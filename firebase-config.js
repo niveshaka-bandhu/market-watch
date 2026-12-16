@@ -6,8 +6,8 @@
 // (see FIREBASE_SETUP.md). While apiKey still says YOUR_API_KEY, the app runs exactly as
 // before and loads nothing from Firebase.
 const FIREBASE_CONFIG = {
-  apiKey: 'YOUR_API_KEY',
-  authDomain: 'YOUR_PROJECT_ID.firebaseapp.com',
-  projectId: 'YOUR_PROJECT_ID',
-  appId: 'YOUR_APP_ID'
+  apiKey: 'AIzaSyAbKUOvLUVL48hZfiT7zZChkQUmqAneb3w',
+  authDomain: 'finance-c46b1.firebaseapp.com',
+  projectId: 'finance-c46b1',
+  appId: '1:52189236671:web:5f4e08e564b9156cb5e50a'
 };
