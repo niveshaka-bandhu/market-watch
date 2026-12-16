@@ -1,4 +1,4 @@
-const CACHE_NAME = 'quant-verdict-v6';
+const CACHE_NAME = 'quant-verdict-v7';
 const ASSETS = [
   './',
   './index.html',
@@ -8,7 +8,10 @@ const ASSETS = [
   './js/data.js',
   './js/indicators.js',
   './js/verdict.js',
-  './js/charts.js'
+  './js/charts.js',
+  './js/mock-trade.js',
+  './js/firebase-config.js',
+  './js/firebase.js'
 ];
 
 self.addEventListener('install', (e) => {
@@ -41,7 +44,32 @@ self.addEventListener('activate', (e) => {
   self.clients.claim();
 });
 
+// Requests the service worker must NOT touch. Firebase talks to Google over
+// POSTs and long-lived streaming responses; routing those through
+// respondWith() buffers them (and cache.put() on a never-ending stream grows
+// without bound) and can break sign-in and live sync. The Apps Script JSONP
+// calls are unique per request, so caching them only fills storage with
+// responses that can never be reused.
+const BYPASS_HOSTS = [
+  'firestore.googleapis.com',
+  'identitytoolkit.googleapis.com',
+  'securetoken.googleapis.com',
+  'firebaseinstallations.googleapis.com',
+  'firebase.googleapis.com',
+  'www.googleapis.com',
+  'apis.google.com',
+  'accounts.google.com',
+  'script.google.com',
+  'script.googleusercontent.com'
+];
+function shouldBypass(request) {
+  if (request.method !== 'GET') return true;
+  const host = new URL(request.url).hostname;
+  return BYPASS_HOSTS.indexOf(host) !== -1 || /\.(firebaseapp\.com|firebaseio\.com)$/.test(host);
+}
+
 self.addEventListener('fetch', (e) => {
+  if (shouldBypass(e.request)) return; // let the browser handle it natively
   e.respondWith(
     // cache: 'reload' forces this fetch to bypass the browser's own HTTP
     // cache and always hit the network, not just prefer it. Without this,

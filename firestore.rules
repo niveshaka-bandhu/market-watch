@@ -1,0 +1,298 @@
+rules_version = '2';
+
+// =============================================================================
+// Indian Quant Verdict - Firestore security rules
+//
+// Principles
+//   1. Everything is denied unless a rule below explicitly allows it.
+//   2. Personal data lives under the signed-in user's own uid and is invisible
+//      to everyone else. The only world-readable data is the leaderboard.
+//   3. Every write is shape-checked: exact field names, types, ranges, lengths.
+//      Clients cannot add stray fields or store arbitrary blobs.
+//   4. Timestamps must be the server's (serverTimestamp() == request.time).
+//   5. The mock trading account cannot be edited freely. A balance or position
+//      change is only accepted together with a matching order document in the
+//      same atomic write, and the rules re-do the arithmetic.
+//
+// What these rules CANNOT do (no server code runs here)
+//   They cannot know the real market price. A mock order's price is whatever
+//   the client sends. A player can therefore still invent a favourable fill
+//   price. See the STRICT MODE block in orderOk() for the fix, which needs a
+//   trusted source (e.g. an Apps Script) publishing quotes.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------- helpers --------------------------------
+    function signedIn() { return request.auth != null; }
+    function isOwner(uid) { return request.auth != null && request.auth.uid == uid; }
+
+    // Google-signed-in users carry a "name" claim; anonymous guests do not.
+    function hasName() { return request.auth.token.get('name', '') != ''; }
+
+    // NSE/BSE style symbols: M&M, BAJAJ-AUTO, ^NSEI ...
+    function validSymbol(s) { return s is string && s.matches('^[A-Z0-9&.^-]{1,20}$'); }
+
+    function str(v, max) { return v is string && v.size() <= max; }
+    function num(v, lo, hi) { return v is number && v >= lo && v <= hi; }
+    function whole(v, lo, hi) { return v is int && v >= lo && v <= hi; }
+    function approx(a, b, tol) { return math.abs(a - b) <= tol; }
+
+    function keysOnly(keys) { return request.resource.data.keys().hasOnly(keys); }
+    function keysAll(keys) { return request.resource.data.keys().hasAll(keys); }
+
+    // ------------------------------ user profile ----------------------------
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+
+      allow create: if isOwner(uid)
+        && keysOnly(['displayName', 'createdAt', 'updatedAt'])
+        && keysAll(['displayName', 'createdAt', 'updatedAt'])
+        && str(request.resource.data.displayName, 60)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isOwner(uid)
+        && keysOnly(['displayName', 'createdAt', 'updatedAt'])
+        && keysAll(['displayName', 'createdAt', 'updatedAt'])
+        && str(request.resource.data.displayName, 60)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isOwner(uid);
+
+      // ------------------------------ watchlist -----------------------------
+      match /watchlist/{symbol} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid) && validSymbol(symbol)
+          && keysOnly(['symbol', 'note', 'addedAt'])
+          && keysAll(['symbol', 'addedAt'])
+          && request.resource.data.symbol == symbol
+          && str(request.resource.data.get('note', ''), 280)
+          && request.resource.data.addedAt == request.time;
+
+        // Only the note may change; addedAt is fixed.
+        allow update: if isOwner(uid) && validSymbol(symbol)
+          && keysOnly(['symbol', 'note', 'addedAt'])
+          && keysAll(['symbol', 'addedAt'])
+          && request.resource.data.symbol == symbol
+          && str(request.resource.data.get('note', ''), 280)
+          && request.resource.data.addedAt == resource.data.addedAt;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // ------------------- holdings (manual real portfolio) -----------------
+      match /holdings/{symbol} {
+        allow read: if isOwner(uid);
+
+        allow create, update: if isOwner(uid) && validSymbol(symbol)
+          && keysOnly(['symbol', 'qty', 'avgCost', 'updatedAt'])
+          && keysAll(['symbol', 'qty', 'avgCost', 'updatedAt'])
+          && request.resource.data.symbol == symbol
+          && num(request.resource.data.qty, 0.0001, 1000000000)
+          && num(request.resource.data.avgCost, 0.0001, 1000000000)
+          && request.resource.data.updatedAt == request.time;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // ------------- transactions (inputs for the tax P&L helper) -----------
+      match /transactions/{txId} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid) && txOk()
+          && request.resource.data.createdAt == request.time;
+
+        allow update: if isOwner(uid) && txOk()
+          && request.resource.data.createdAt == resource.data.createdAt;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // --------------------------------- alerts -----------------------------
+      // triggeredAt is only ever written by a trusted server process (Admin
+      // credentials bypass these rules); clients can neither set nor change it.
+      match /alerts/{alertId} {
+        allow read: if isOwner(uid);
+
+        allow create: if isOwner(uid) && alertOk()
+          && request.resource.data.createdAt == request.time
+          && !('triggeredAt' in request.resource.data);
+
+        allow update: if isOwner(uid) && alertOk()
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.get('triggeredAt', null) == resource.data.get('triggeredAt', null);
+
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    function txOk() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['symbol', 'side', 'qty', 'price', 'fees', 'tradeDate', 'note', 'createdAt'])
+        && d.keys().hasAll(['symbol', 'side', 'qty', 'price', 'fees', 'tradeDate', 'createdAt'])
+        && validSymbol(d.symbol)
+        && d.side in ['BUY', 'SELL']
+        && whole(d.qty, 1, 1000000000)
+        && num(d.price, 0.0001, 1000000000)
+        && num(d.fees, 0, 1000000000)
+        && d.tradeDate is string
+        && d.tradeDate.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
+        && str(d.get('note', ''), 200);
+    }
+
+    function alertOk() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['symbol', 'level', 'direction', 'active', 'createdAt', 'triggeredAt'])
+        && d.keys().hasAll(['symbol', 'level', 'direction', 'active', 'createdAt'])
+        && validSymbol(d.symbol)
+        && num(d.level, 0.0001, 100000000)
+        && d.direction in ['above', 'below']
+        && d.active is bool;
+    }
+
+    // ---------------------------- mock trading ------------------------------
+    // mock/{uid}                  account: cash + a map of open positions
+    // mock/{uid}/orders/{orderId} append-only ledger of fills
+    //
+    // A trade is ONE atomic write (a transaction or batch) that
+    //   (a) creates a new order document, and
+    //   (b) updates the account so that lastOrderId == that order's id.
+    // The account rule only accepts an update when such an order is created in
+    // the same write; the order rule re-checks the cash and position maths.
+    match /mock/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && accountCreateOk();
+      allow update: if isOwner(uid) && accountUpdateOk(uid);
+      allow delete: if isOwner(uid);          // lets a player reset their game
+
+      match /orders/{orderId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && orderOk(uid, orderId);
+        allow delete: if isOwner(uid);        // part of a reset
+        // no update: fills are immutable
+      }
+    }
+
+    function orderPath(uid, id) {
+      return /databases/$(database)/documents/mock/$(uid)/orders/$(id);
+    }
+
+    function accountCreateOk() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['cash', 'startingCash', 'positions', 'orderCount', 'lastOrderId', 'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['cash', 'startingCash', 'positions', 'orderCount', 'lastOrderId', 'createdAt', 'updatedAt'])
+        && d.startingCash in [100000, 500000, 1000000, 5000000]
+        && d.cash == d.startingCash
+        && d.positions is map
+        && d.positions.size() == 0
+        && d.orderCount == 0
+        && d.lastOrderId == ''
+        && d.createdAt == request.time
+        && d.updatedAt == request.time;
+    }
+
+    function accountUpdateOk(uid) {
+      let n = request.resource.data;
+      let o = resource.data;
+      return n.diff(o).affectedKeys().hasOnly(['cash', 'positions', 'orderCount', 'lastOrderId', 'updatedAt'])
+        && n.orderCount == o.orderCount + 1
+        && n.updatedAt == request.time
+        && n.lastOrderId is string
+        && n.lastOrderId.size() > 0
+        && n.lastOrderId.size() <= 40
+        && n.lastOrderId != o.lastOrderId
+        && existsAfter(orderPath(uid, n.lastOrderId))
+        && !exists(orderPath(uid, n.lastOrderId));
+    }
+
+    function orderOk(uid, orderId) {
+      let o = request.resource.data;
+      let acct = /databases/$(database)/documents/mock/$(uid);
+      let b = get(acct).data;          // account before this write
+      let a = getAfter(acct).data;     // account after this write
+      return o.keys().hasOnly(['symbol', 'side', 'qty', 'price', 'fees', 'product', 'ts'])
+        && o.keys().hasAll(['symbol', 'side', 'qty', 'price', 'fees', 'product', 'ts'])
+        && validSymbol(o.symbol)
+        && o.side in ['BUY', 'SELL']
+        && o.product in ['CNC', 'MIS']
+        && whole(o.qty, 1, 1000000)
+        && num(o.price, 0.01, 1000000)
+        && num(o.fees, 0, 100000)
+        && o.fees <= o.qty * o.price * 0.05
+        && o.ts == request.time
+        // the account update must point at exactly this order
+        && a.lastOrderId == orderId
+        && a.orderCount == b.orderCount + 1
+        // only the traded symbol's position may change, and the map stays small
+        && a.positions.diff(b.positions).affectedKeys().hasOnly([o.symbol])
+        && a.positions.size() <= 50
+        && (!(o.symbol in a.positions) || a.positions[o.symbol].keys().hasOnly(['qty', 'avgPrice']))
+        && (o.side == 'BUY' ? buyOk(b, a, o) : sellOk(b, a, o));
+      // ---- STRICT MODE (optional) --------------------------------------------
+      // Make fills cheat-resistant by pinning the price to a quote published by
+      // a trusted process (Admin credentials bypass rules, so only your own
+      // server/Apps Script can write /quotes). Add these lines before the final
+      // semicolon above:
+      //   && exists(/databases/$(database)/documents/quotes/$(o.symbol))
+      //   && approx(get(/databases/$(database)/documents/quotes/$(o.symbol)).data.price, o.price, o.price * 0.005)
+      //   && get(/databases/$(database)/documents/quotes/$(o.symbol)).data.updatedAt > request.time - duration.value(10, 'm')
+    }
+
+    function buyOk(b, a, o) {
+      let bp = b.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
+      let ap = a.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
+      return a.cash >= 0
+        && approx(a.cash, b.cash - (o.qty * o.price + o.fees), 0.05)
+        && ap.qty == bp.qty + o.qty
+        && approx(ap.avgPrice, (bp.qty * bp.avgPrice + o.qty * o.price) / (bp.qty + o.qty), 0.01);
+    }
+
+    function sellOk(b, a, o) {
+      let bp = b.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
+      let ap = a.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
+      return o.qty <= bp.qty
+        && approx(a.cash, b.cash + (o.qty * o.price - o.fees), 0.05)
+        && ap.qty == bp.qty - o.qty
+        && (ap.qty == 0 || approx(ap.avgPrice, bp.avgPrice, 0.01));
+    }
+
+    // Prices published by a trusted process. Nobody can write from a client.
+    match /quotes/{symbol} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    // ------------------------------ leaderboard -----------------------------
+    // Public to any signed-in user. Only Google-signed-in players (not guests)
+    // may publish, under their real Google name, at most once a minute. The
+    // return must be consistent with the equity and their starting cash.
+    // Equity itself is self-reported (see the note at the top).
+    match /leaderboard/{uid} {
+      allow read: if signedIn();
+      allow create: if isOwner(uid) && hasName() && leaderOk(uid);
+      allow update: if isOwner(uid) && hasName() && leaderOk(uid)
+        && request.time > resource.data.updatedAt + duration.value(60, 's');
+      allow delete: if isOwner(uid);
+    }
+
+    function leaderOk(uid) {
+      let d = request.resource.data;
+      let start = get(/databases/$(database)/documents/mock/$(uid)).data.startingCash;
+      return d.keys().hasOnly(['displayName', 'equity', 'returnPct', 'updatedAt'])
+        && d.keys().hasAll(['displayName', 'equity', 'returnPct', 'updatedAt'])
+        && d.displayName == request.auth.token.get('name', '')
+        && num(d.equity, 0, 100000000000)
+        && approx(d.returnPct, (d.equity / start - 1) * 100, 0.05)
+        && d.updatedAt == request.time;
+    }
+
+    // ------------------------------ everything else -------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
