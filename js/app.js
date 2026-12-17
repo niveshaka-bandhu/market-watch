@@ -3824,7 +3824,7 @@ const App = (() => {
   // the Learn tab just because a background fetch finished.
   function refreshCurrentView() {
     updateAssetTitle(); // the sheet (and so the company name) can change after load, e.g. via a retry
-    if (state.view === 'learn') return;
+    if (state.view === 'learn' || state.view === 'me') return;
     setWorkspace(state.view === 'quant' ? 'quant' : 'market');
   }
 
@@ -3833,6 +3833,7 @@ const App = (() => {
     if (!el || !state.rawInput) return;
     const displayName = (state.sheet && state.sheet.companyName) || state.rawInput;
     el.textContent = 'Strategic Asset Intelligence Center (' + displayName + ')';
+    if (typeof Me !== 'undefined') Me.syncTitleButtons();
   }
 
   // Inputs that auto-fill only when empty (so a user's own edits survive a
@@ -4068,12 +4069,24 @@ const App = (() => {
     const radio = document.querySelector('input[name="workspace"][value="' + view + '"]');
     if (radio) radio.checked = true;
     $$('.mnav-btn[data-nav]').forEach((b) => b.classList.remove('active'));
-    const key = navKey || (view === 'market' ? 'home' : view === 'learn' ? 'more' : 'quality');
+    const key = navKey || (view === 'market' ? 'home' : view === 'learn' || view === 'me' ? 'more' : 'quality');
     const navBtn = document.querySelector('.mnav-btn[data-nav="' + key + '"]');
     if (navBtn) navBtn.classList.add('active');
 
     const backHomeBtn = $('#mobile-back-home');
     if (backHomeBtn) backHomeBtn.style.display = view === 'quant' ? '' : 'none';
+
+    // My Money (watchlist, portfolio, mock trading) works without a ticker too.
+    if (view === 'me') {
+      hide($('#view-market'));
+      hide($('#view-quant'));
+      hide($('#view-learn'));
+      show($('#view-me'));
+      if (typeof Me !== 'undefined') Me.show();
+      return;
+    }
+    hide($('#view-me'));
+    if (typeof Me !== 'undefined') Me.hide();
 
     // Learn is static educational content — deliberately doesn't require a
     // ticker to be loaded, so a first-time visitor can read it before ever
@@ -4361,7 +4374,16 @@ const App = (() => {
     show($('#main-content'));
   }
 
-  return { init };
+  // Small surface for the My Money screens: which stock is loaded, load another,
+  // and switch views.
+  function analyse(sym) {
+    const input = $('#ticker-input');
+    if (input) input.value = sym;
+    setWorkspace('market');
+    return loadTicker();
+  }
+
+  return { init, currentTicker: () => state.rawInput, analyse, showView: setWorkspace };
 })();
 
 document.addEventListener('DOMContentLoaded', App.init);

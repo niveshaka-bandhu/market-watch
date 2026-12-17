@@ -6,7 +6,7 @@ const DataService = (() => {
   // yahoo-cors-worker.js) for a dedicated CORS proxy that isn't shared with
   // the public internet's traffic. Leave blank to rely on the public
   // fallbacks only.
-  const YAHOO_PROXY_WORKER = 'https://yahoo-chart-proxy.vritramitra.workers.dev/';
+  const YAHOO_PROXY_WORKER = ''; // e.g. 'https://yahoo-chart-proxy.you.workers.dev'
 
   function normalizeTicker(raw) {
     let t = (raw || '').toUpperCase().trim();
@@ -182,5 +182,98 @@ const DataService = (() => {
     return raceSources(urls, (json) => parseChart(json, false));
   }
 
-  return { normalizeTicker, loadAll, fetchIntraday, fetchBenchmarkHistory };
+  // ---------- light-weight quotes (watchlist, portfolio, mock trading) ----------
+  // parseChart() insists on 20+ daily bars, which is right for analysis but
+  // useless for "what is it trading at right now", so quotes have their own
+  // small request (5 days of daily bars) and parser.
+
+  // Exchange timestamps are UTC seconds; Indian dates are UTC+5:30 with no DST.
+  function istDate(sec) {
+    return new Date((sec + 19800) * 1000).toISOString().slice(0, 10);
+  }
+
+  function parseQuote(json) {
+    const result = json && json.chart && json.chart.result && json.chart.result[0];
+    if (!result || !result.meta) throw new Error('Empty quote');
+    const meta = result.meta;
+    const price = Number(meta.regularMarketPrice);
+    if (!(price > 0)) throw new Error('No price');
+    const ts = result.timestamp || [];
+    const q = result.indicators && result.indicators.quote && result.indicators.quote[0];
+    const closes = (q && q.close) || [];
+    const quoteSec = Number(meta.regularMarketTime) || ts[ts.length - 1] || 0;
+    const quoteDay = quoteSec ? istDate(quoteSec) : null;
+    // Yesterday's close = the latest daily bar from an EARLIER date than the
+    // quote. (meta.chartPreviousClose is the close before the whole range
+    // starts, i.e. five sessions ago, so it can't be used for a day change.)
+    let prev = null;
+    for (let i = ts.length - 1; i >= 0 && quoteDay; i--) {
+      if (closes[i] != null && !isNaN(closes[i]) && istDate(ts[i]) < quoteDay) {
+        prev = Number(closes[i]);
+        break;
+      }
+    }
+    return {
+      symbol: meta.symbol,
+      name: meta.shortName || meta.longName || meta.symbol,
+      price,
+      prevClose: prev,
+      change: prev ? price - prev : null,
+      changePct: prev ? (price / prev - 1) * 100 : null,
+      time: quoteSec * 1000
+    };
+  }
+
+  function fetchQuote(ticker) {
+    return raceSources(chartUrls(ticker, '1d', '5d'), parseQuote);
+  }
+
+  // Many symbols at once, a few requests in flight at a time so the public
+  // CORS proxies aren't hammered. A symbol that fails maps to null.
+  async function fetchQuotes(tickers, concurrency) {
+    const out = {};
+    const queue = Array.from(new Set(tickers.filter(Boolean)));
+    const workers = Array.from({ length: Math.min(concurrency || 4, queue.length) }, async () => {
+      while (queue.length) {
+        const t = queue.shift();
+        try {
+          out[t] = await fetchQuote(t);
+        } catch (e) {
+          out[t] = null;
+        }
+      }
+    });
+    await Promise.all(workers);
+    return out;
+  }
+
+  function parseDailyCloses(json) {
+    const result = json && json.chart && json.chart.result && json.chart.result[0];
+    if (!result || !result.timestamp) throw new Error('Empty chart');
+    const q = result.indicators && result.indicators.quote && result.indicators.quote[0];
+    if (!q) throw new Error('No closes');
+    const rows = [];
+    result.timestamp.forEach((t, i) => {
+      if (q.close[i] != null && !isNaN(q.close[i])) rows.push({ date: istDate(t), close: Number(q.close[i]) });
+    });
+    if (!rows.length) throw new Error('No closes');
+    return rows;
+  }
+
+  // The closing price of a given trading day (YYYY-MM-DD, India time). If that
+  // date had no session, the latest earlier close is used. Returns null if
+  // the date is older than the window fetched.
+  async function fetchDailyClose(ticker, dateStr) {
+    const rows = await raceSources(chartUrls(ticker, '1d', '3mo'), parseDailyCloses);
+    let best = null;
+    rows.forEach((r) => {
+      if (r.date <= dateStr) best = r;
+    });
+    return best;
+  }
+
+  return {
+    normalizeTicker, loadAll, fetchIntraday, fetchBenchmarkHistory,
+    fetchQuote, fetchQuotes, fetchDailyClose, parseQuote, parseDailyCloses
+  };
 })();
