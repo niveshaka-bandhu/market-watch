@@ -39,16 +39,17 @@ async function trade(db, uid, o = {}, tweak = {}) {
   const orderRef = doc(collection(db, 'mock', uid, 'orders'));
   return runTransaction(db, async (tx) => {
     const a = (await tx.get(accountRef)).data();
-    const held = a.positions[order.symbol] || { qty: 0, avgPrice: 0 };
+    const key = order.product === 'MIS' ? order.symbol + ':MIS' : order.symbol; // intraday is its own position
+    const held = a.positions[key] || { qty: 0, avgPrice: 0 };
     const value = order.qty * order.price;
     let cash, positions = { ...a.positions };
     if (order.side === 'BUY') {
       const qty = held.qty + order.qty;
-      positions[order.symbol] = { qty, avgPrice: (held.qty * held.avgPrice + value) / qty };
+      positions[key] = { qty, avgPrice: (held.qty * held.avgPrice + value) / qty };
       cash = a.cash - value - order.fees;
     } else {
       const qty = held.qty - order.qty;
-      if (qty === 0) delete positions[order.symbol]; else positions[order.symbol] = { qty, avgPrice: held.avgPrice };
+      if (qty === 0) delete positions[key]; else positions[key] = { qty, avgPrice: held.avgPrice };
       cash = a.cash + value - order.fees;
     }
     tx.update(accountRef, {
@@ -202,6 +203,23 @@ describe('mock trades', () => {
   test('cannot inflate a position or improve its average price', async () => {
     await assertFails(trade(db, 'alice', {}, { account: { positions: { TCS: { qty: 500, avgPrice: 3500 } } } }));
     await assertFails(trade(db, 'alice', {}, { account: { positions: { TCS: { qty: 10, avgPrice: 1 } } } }));
+  });
+  test('intraday positions are kept separate from delivery', async () => {
+    await assertSucceeds(trade(db, 'alice', { qty: 10, price: 3500 }));
+    await assertSucceeds(trade(db, 'alice', { qty: 5, price: 3510, product: 'MIS', fees: 0.53 }));
+    const a = (await getDoc(doc(db, 'mock', 'alice'))).data();
+    assert(a.positions.TCS.qty === 10 && a.positions['TCS:MIS'].qty === 5, 'two separate positions');
+    await assertSucceeds(trade(db, 'alice', { side: 'SELL', qty: 5, price: 3520, product: 'MIS', fees: 0.53 }));
+    const b = (await getDoc(doc(db, 'mock', 'alice'))).data();
+    assert(!('TCS:MIS' in b.positions) && b.positions.TCS.qty === 10, 'closing intraday leaves delivery alone');
+  });
+  test('an intraday buy cannot be booked into the delivery position (or the reverse)', async () => {
+    await assertFails(trade(db, 'alice', { qty: 5, price: 3500, product: 'MIS' }, { account: { positions: { TCS: { qty: 5, avgPrice: 3500 } } } }));
+    await assertFails(trade(db, 'alice', { qty: 5, price: 3500, product: 'CNC' }, { account: { positions: { 'TCS:MIS': { qty: 5, avgPrice: 3500 } } } }));
+  });
+  test('delivery shares cannot be sold as intraday', async () => {
+    await trade(db, 'alice', { qty: 10, price: 3500 });
+    await assertFails(trade(db, 'alice', { side: 'SELL', qty: 5, price: 3600, product: 'MIS' }));
   });
   test('cannot touch a different symbol in the same trade', async () => {
     await assertFails(trade(db, 'alice', {}, { account: { positions: { TCS: { qty: 10, avgPrice: 3500 }, INFY: { qty: 1000, avgPrice: 1 } } } }));

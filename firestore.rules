@@ -155,7 +155,7 @@ service cloud.firestore {
     }
 
     // ---------------------------- mock trading ------------------------------
-    // mock/{uid}                  account: cash + a map of open positions
+    // mock/{uid}                  account: cash + a map of open positions (key: SYMBOL, or SYMBOL:MIS for intraday)
     // mock/{uid}/orders/{orderId} append-only ledger of fills
     //
     // A trade is ONE atomic write (a transaction or batch) that
@@ -175,6 +175,12 @@ service cloud.firestore {
         allow delete: if isOwner(uid);        // part of a reset
         // no update: fills are immutable
       }
+    }
+
+    // Position-map key for an order: the plain symbol for delivery (CNC), and
+    // "SYMBOL:MIS" for intraday, so the two kinds of holding stay separate.
+    function posKey(o) {
+      return o.product == 'MIS' ? o.symbol + ':MIS' : o.symbol;
     }
 
     function orderPath(uid, id) {
@@ -228,9 +234,9 @@ service cloud.firestore {
         && a.lastOrderId == orderId
         && a.orderCount == b.orderCount + 1
         // only the traded symbol's position may change, and the map stays small
-        && a.positions.diff(b.positions).affectedKeys().hasOnly([o.symbol])
+        && a.positions.diff(b.positions).affectedKeys().hasOnly([posKey(o)])
         && a.positions.size() <= 50
-        && (!(o.symbol in a.positions) || a.positions[o.symbol].keys().hasOnly(['qty', 'avgPrice']))
+        && (!(posKey(o) in a.positions) || a.positions[posKey(o)].keys().hasOnly(['qty', 'avgPrice']))
         && (o.side == 'BUY' ? buyOk(b, a, o) : sellOk(b, a, o));
       // ---- STRICT MODE (optional) --------------------------------------------
       // Make fills cheat-resistant by pinning the price to a quote published by
@@ -243,8 +249,8 @@ service cloud.firestore {
     }
 
     function buyOk(b, a, o) {
-      let bp = b.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
-      let ap = a.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
+      let bp = b.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
+      let ap = a.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
       return a.cash >= 0
         && approx(a.cash, b.cash - (o.qty * o.price + o.fees), 0.05)
         && ap.qty == bp.qty + o.qty
@@ -252,8 +258,8 @@ service cloud.firestore {
     }
 
     function sellOk(b, a, o) {
-      let bp = b.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
-      let ap = a.positions.get(o.symbol, {'qty': 0, 'avgPrice': 0});
+      let bp = b.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
+      let ap = a.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
       return o.qty <= bp.qty
         && approx(a.cash, b.cash + (o.qty * o.price - o.fees), 0.05)
         && ap.qty == bp.qty - o.qty

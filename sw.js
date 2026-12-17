@@ -1,4 +1,4 @@
-const CACHE_NAME = 'quant-verdict-v7';
+const CACHE_NAME = 'quant-verdict-v8';
 const ASSETS = [
   './',
   './index.html',
@@ -11,7 +11,9 @@ const ASSETS = [
   './js/charts.js',
   './js/mock-trade.js',
   './js/firebase-config.js',
-  './js/firebase.js'
+  './js/firebase.js',
+  './js/vault.js',
+  './js/me.js'
 ];
 
 self.addEventListener('install', (e) => {
