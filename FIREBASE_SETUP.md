@@ -51,7 +51,7 @@ I could not run Firestore's rules engine where I wrote them, so run this once on
 npm --prefix rules-tests install
 npx --prefix rules-tests firebase emulators:exec --only firestore --project demo-quant "npm --prefix rules-tests test"
 ```
-37 tests cover ownership, field validation, the mock-trade arithmetic and the leaderboard. All should pass.
+52 tests cover ownership, field validation, the mock-trade arithmetic and the leaderboard. All should pass.
 You can also use the **Rules Playground** in the console for single requests.
 
 ## Your data layout
@@ -62,7 +62,9 @@ You can also use the **Rules Playground** in the console for single requests.
 | `users/{uid}/holdings/{SYMBOL}` | owner | real portfolio: qty, average cost |
 | `users/{uid}/transactions/{id}` | owner | trade records (rules and data layer exist; no screen uses them) |
 | `users/{uid}/alerts/{id}` | owner | price alerts (`triggeredAt` is server-only) |
-| `mock/{uid}`, `mock/{uid}/orders/{id}` | owner | mock account (positions keyed `SYMBOL` or `SYMBOL:MIS`) and its order ledger |
+| `mock/{uid}`, `mock/{uid}/orders/{id}` | owner | mock account (cash, `locked` collateral for shorts, positions keyed `SYMBOL` for longs and `SYMBOL:SHORT` for shorts) and its order ledger |
+| `mock/{uid}/exits/{SYMBOL:LONG or SHORT}` | owner | automatic exits: target / stop / trailing stop / sell date |
+| `mock/{uid}/pending/{id}` | owner | waiting orders: limit, AMO, good-till-a-date |
 | `leaderboard/{uid}` | anyone signed in reads, Google users write their own | public scores |
 | `quotes/{SYMBOL}` | anyone signed in reads, nobody writes | for strict mode, below |
 
@@ -81,5 +83,12 @@ The watchlist, portfolio and mock trading screens (More -> Watchlist / Portfolio
 connected and someone signs in, the same screens save to their account instead, and a banner offers to move
 anything saved on the device into the account.
 
-Intraday (MIS) positions are stored under `SYMBOL:MIS`, separate from delivery (`SYMBOL`), so they can be
-squared off on their own. If you ever edit `firestore.rules`, keep `posKey()` in step with `js/mock-trade.js`.
+Mock trading is delivery-style: Buy, Sell, Short and Cover. Shorts are kept under `SYMBOL:SHORT` with the
+sale value locked as collateral in the account's `locked` field. Intraday (MIS) trading has been removed;
+a position left over from the earlier version can still be sold, nothing else. Exits and waiting orders
+move no money themselves: when one triggers, the app places an ordinary order, and the rules check that
+order's arithmetic like any other. If you edit `firestore.rules`, keep `posKey()` and the four order
+checks in step with `js/mock-trade.js`.
+
+**After updating, paste the new `firestore.rules` into the console again** (Firestore -> Rules -> Publish).
+Until you do, shorting, exits and waiting orders will be refused when you are signed in.
