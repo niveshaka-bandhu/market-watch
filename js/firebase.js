@@ -288,6 +288,15 @@ const FB = (() => {
   };
 
   // ------------------------------- mock trading -------------------------------
+  // Besides the account and its order ledger there are two small collections of
+  // standing instructions: exits (target / stop / trailing stop / sell date) and
+  // pending (limit, after-market and valid-till-a-date orders). Neither moves money by
+  // itself: when one triggers, the app places an ordinary order via trade().
+  const MOCK_DOCS = ['exits', 'pending'];
+  function mockCol(col) {
+    if (MOCK_DOCS.indexOf(col) < 0) throw new Error('Unknown collection: ' + col);
+    return col;
+  }
   const mock = {
     async account() {
       const snap = await fb().getDoc(fb().doc(db, 'mock', uid()));
@@ -297,6 +306,7 @@ const FB = (() => {
       const cash = startingCash || MockTrade.DEFAULT_CASH;
       await fb().setDoc(fb().doc(db, 'mock', uid()), {
         cash,
+        locked: 0,
         startingCash: cash,
         positions: {},
         orderCount: 0,
@@ -305,25 +315,41 @@ const FB = (() => {
         updatedAt: fb().serverTimestamp()
       });
     },
-    // One atomic read-modify-write: the account update and the order document
-    // commit together (the rules only accept them as a pair), and a second
-    // device trading at the same moment forces a retry instead of a lost update.
-    async trade(order) {
+    // One atomic read-modify-write: the account update and the order document commit
+    // together (the rules only accept them as a pair), and a second device trading at
+    // the same moment forces a retry instead of a lost update.
+    //
+    // extras.remove / extras.save ride in the SAME transaction. That is what makes an
+    // automatic fill exactly-once: the waiting order or exit that triggered it is read
+    // first and deleted with the trade, so a second device that tries to fill the same
+    // one finds it gone and stops instead of trading twice.
+    async trade(order, extras) {
+      extras = extras || {};
       const me = uid();
       const accountRef = fb().doc(db, 'mock', me);
       const orderRef = fb().doc(fb().collection(db, 'mock', me, 'orders'));
+      const refOf = (col, id) => fb().doc(db, 'mock', me, mockCol(col), id);
       return fb().runTransaction(db, async (tx) => {
+        for (const item of extras.remove || []) {
+          const s = await tx.get(refOf(item.col, item.id));
+          if (!s.exists()) {
+            const e = new Error('That order was already handled.');
+            e.code = 'already-done';
+            throw e;
+          }
+        }
         const snap = await tx.get(accountRef);
         if (!snap.exists()) throw new Error('Create your mock account first.');
         const r = MockTrade.applyOrder(snap.data(), order);
         tx.update(accountRef, {
           cash: r.cash,
+          locked: r.locked,
           positions: r.positions,
           orderCount: r.orderCount,
           lastOrderId: orderRef.id,
           updatedAt: fb().serverTimestamp()
         });
-        tx.set(orderRef, {
+        const doc = {
           symbol: order.symbol,
           side: order.side,
           qty: order.qty,
@@ -331,8 +357,14 @@ const FB = (() => {
           fees: r.fees,
           product: order.product,
           ts: fb().serverTimestamp()
-        });
-        return { orderId: orderRef.id, cash: r.cash, positions: r.positions, fees: r.fees, value: r.value };
+        };
+        if (order.note) doc.note = String(order.note).slice(0, 60);
+        tx.set(orderRef, doc);
+        (extras.remove || []).forEach((item) => tx.delete(refOf(item.col, item.id)));
+        (extras.save || []).forEach((item) =>
+          tx.set(refOf(item.col, item.id), Object.assign({}, item.data, { createdAt: fb().serverTimestamp() }))
+        );
+        return { orderId: orderRef.id, cash: r.cash, locked: r.locked, positions: r.positions, fees: r.fees, value: r.value };
       });
     },
     async orders(n) {
@@ -340,7 +372,21 @@ const FB = (() => {
       const snap = await fb().getDocs(q);
       return snap.docs.map(plain);
     },
-    // Start over: clear the ledger, then the account.
+    async list(col) {
+      const snap = await fb().getDocs(fb().collection(db, 'mock', uid(), mockCol(col)));
+      return snap.docs.map(plain);
+    },
+    // id = null lets the database pick one (waiting orders); exits use SYMBOL:LONG / SYMBOL:SHORT.
+    async save(col, id, data) {
+      const me = uid();
+      const ref = id ? fb().doc(db, 'mock', me, mockCol(col), id) : fb().doc(fb().collection(db, 'mock', me, mockCol(col)));
+      await fb().setDoc(ref, Object.assign({}, data, { createdAt: fb().serverTimestamp() }));
+      return ref.id;
+    },
+    async remove(col, id) {
+      await fb().deleteDoc(fb().doc(db, 'mock', uid(), mockCol(col), id));
+    },
+    // Start over: clear the ledger and the standing instructions, then the account.
     async reset() {
       const me = uid();
       for (;;) {
@@ -349,6 +395,14 @@ const FB = (() => {
         const batch = fb().writeBatch(db);
         snap.docs.forEach((d) => batch.delete(d.ref));
         await batch.commit();
+      }
+      for (const col of MOCK_DOCS) {
+        const snap = await fb().getDocs(fb().collection(db, 'mock', me, col));
+        if (!snap.empty) {
+          const batch = fb().writeBatch(db);
+          snap.docs.forEach((d) => batch.delete(d.ref));
+          await batch.commit();
+        }
       }
       await fb().deleteDoc(fb().doc(db, 'mock', me));
     }
