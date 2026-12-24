@@ -117,14 +117,28 @@ const Vault = (() => {
   };
 
   // ------------------------------- mock game -------------------------------
-  // On the device the account and its ledger live under ONE key and are
-  // written together, so a trade can never half-save.
-  const localGame = () => store.get('mock', null); // { account, orders: newest first }
+  // On the device the account, its ledger, the exits and the waiting orders live under
+  // ONE key and are written together, so a trade (which may also consume a waiting
+  // order or create an exit) can never half-save.
+  const MOCK_DOCS = ['exits', 'pending'];
+  function localGame() {
+    const g = store.get('mock', null); // { account, orders (newest first), exits: [], pending: [] }
+    if (!g) return null;
+    g.exits = g.exits || [];
+    g.pending = g.pending || [];
+    g.account.locked = g.account.locked || 0; // games saved before shorting existed
+    return g;
+  }
+  const alreadyDone = () => Object.assign(new Error('That order was already handled.'), { code: 'already-done' });
 
   const mock = {
     async account() {
       const c = cloud();
-      if (c) return c.mock.account();
+      if (c) {
+        const a = await c.mock.account();
+        if (a && a.locked == null) a.locked = 0;
+        return a;
+      }
       const g = localGame();
       return g ? g.account : null;
     },
@@ -134,35 +148,76 @@ const Vault = (() => {
       if (c) return c.mock.create(cash);
       if (localGame()) throw new Error('A mock game already exists on this device.');
       store.set('mock', {
-        account: { cash, startingCash: cash, positions: {}, orderCount: 0, lastOrderId: '', createdAt: Date.now() },
-        orders: []
+        account: { cash, locked: 0, startingCash: cash, positions: {}, orderCount: 0, lastOrderId: '', createdAt: Date.now() },
+        orders: [],
+        exits: [],
+        pending: []
       });
     },
-    async trade(order) {
+    // extras.remove = [{col, id}] must still exist (else 'already-done'); they are deleted with the trade.
+    // extras.save   = [{col, id, data}] are written with it. All or nothing.
+    async trade(order, extras) {
+      extras = extras || {};
       const c = cloud();
-      if (c) return c.mock.trade(order);
+      if (c) return c.mock.trade(order, extras);
       const g = localGame();
       if (!g) throw new Error('Create your mock account first.');
+      (extras.remove || []).forEach((item) => {
+        if (!g[item.col] || !g[item.col].some((x) => x.id === item.id)) throw alreadyDone();
+      });
       const r = MockTrade.applyOrder(g.account, order);
       const id = 'L' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-      g.account = Object.assign({}, g.account, { cash: r.cash, positions: r.positions, orderCount: r.orderCount, lastOrderId: id });
-      g.orders.unshift({
-        id, symbol: order.symbol, side: order.side, qty: order.qty, price: order.price,
-        fees: r.fees, product: order.product, ts: Date.now()
-      });
+      g.account = Object.assign({}, g.account, { cash: r.cash, locked: r.locked, positions: r.positions, orderCount: r.orderCount, lastOrderId: id });
+      const entry = { id, symbol: order.symbol, side: order.side, qty: order.qty, price: order.price, fees: r.fees, product: order.product, ts: Date.now() };
+      if (order.note) entry.note = String(order.note).slice(0, 60);
+      g.orders.unshift(entry);
       if (g.orders.length > MAX_LOCAL_ORDERS) g.orders.length = MAX_LOCAL_ORDERS;
+      (extras.remove || []).forEach((item) => {
+        g[item.col] = g[item.col].filter((x) => x.id !== item.id);
+      });
+      (extras.save || []).forEach((item) => {
+        const doc = Object.assign({ id: item.id }, item.data, { createdAt: Date.now() });
+        g[item.col] = g[item.col].filter((x) => x.id !== item.id).concat(doc);
+      });
       store.set('mock', g);
-      return { orderId: id, cash: r.cash, positions: r.positions, fees: r.fees, value: r.value };
+      return { orderId: id, cash: r.cash, locked: r.locked, positions: r.positions, fees: r.fees, value: r.value };
     },
     async orders(n) {
       const c = cloud();
       if (c) {
         return (await c.mock.orders(n || 50)).map((o) => ({
-          id: o.id, symbol: o.symbol, side: o.side, qty: o.qty, price: o.price, fees: o.fees, product: o.product, ts: toMs(o.ts)
+          id: o.id, symbol: o.symbol, side: o.side, qty: o.qty, price: o.price, fees: o.fees, product: o.product, note: o.note || '', ts: toMs(o.ts)
         }));
       }
       const g = localGame();
       return g ? g.orders.slice(0, n || 50) : [];
+    },
+    async list(col) {
+      if (MOCK_DOCS.indexOf(col) < 0) throw new Error('Unknown collection: ' + col);
+      const c = cloud();
+      if (c) return (await c.mock.list(col)).map((d) => Object.assign({}, d, { createdAt: toMs(d.createdAt) }));
+      const g = localGame();
+      return g ? g[col].slice() : [];
+    },
+    async save(col, id, data) {
+      if (MOCK_DOCS.indexOf(col) < 0) throw new Error('Unknown collection: ' + col);
+      const c = cloud();
+      if (c) return c.mock.save(col, id, data);
+      const g = localGame();
+      if (!g) throw new Error('Create your mock account first.');
+      const useId = id || 'P' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      g[col] = g[col].filter((x) => x.id !== useId).concat(Object.assign({ id: useId }, data, { createdAt: Date.now() }));
+      store.set('mock', g);
+      return useId;
+    },
+    async remove(col, id) {
+      if (MOCK_DOCS.indexOf(col) < 0) throw new Error('Unknown collection: ' + col);
+      const c = cloud();
+      if (c) return c.mock.remove(col, id);
+      const g = localGame();
+      if (!g) return;
+      g[col] = g[col].filter((x) => x.id !== id);
+      store.set('mock', g);
     },
     async reset() {
       const c = cloud();
@@ -193,7 +248,8 @@ const Vault = (() => {
       watchlist: store.get('watchlist', []).length,
       holdings: store.get('holdings', []).length,
       game: !!g,
-      orders: g ? g.orders.length : 0
+      orders: g ? g.orders.length : 0,
+      waiting: g ? g.pending.length + g.exits.length : 0
     };
   }
   const hasLocalData = () => {
@@ -244,7 +300,16 @@ const Vault = (() => {
           for (let i = 0; i < chrono.length; i++) {
             say('Moving mock game (' + (i + 1) + '/' + chrono.length + ')…');
             const o = chrono[i];
-            await c.mock.trade({ symbol: o.symbol, side: o.side, qty: o.qty, price: o.price, product: o.product });
+            // The old intraday product no longer exists, so those fills are replayed as delivery.
+            await c.mock.trade({ symbol: o.symbol, side: o.side, qty: o.qty, price: o.price, product: 'CNC', note: o.note });
+          }
+          for (const col of MOCK_DOCS) {
+            for (const item of g[col]) {
+              const data = Object.assign({}, item);
+              delete data.id;
+              delete data.createdAt;
+              await c.mock.save(col, col === 'exits' ? item.id : null, data);
+            }
           }
           out.game = 'moved';
         } catch (e) {
