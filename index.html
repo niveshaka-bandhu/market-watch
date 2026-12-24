@@ -82,6 +82,10 @@
     .me-pill { display:inline-block; font-size:11px; font-weight:700; padding:2px 8px; border-radius:20px; vertical-align:middle; font-family:'Inter',system-ui,sans-serif; }
     .me-pill.on { background:rgba(34,197,94,.15); color:#14532d; } .me-pill.off { background:var(--surface-2); color:var(--text-muted); } .me-pill.mis { background:rgba(230,111,37,.16); color:#8a3d0c; }
     tr.me-mine { background:rgba(58,45,127,.08); }
+    .me-check { display:flex; align-items:center; gap:8px; font-size:13px; margin:10px 0 4px; cursor:pointer; }
+    .me-check input { width:auto; flex:none; margin:0; }
+    .me-exitform { border-top:1px dashed var(--border); padding-top:10px; margin-top:4px; }
+    .me-segs[aria-label="Order type"] .me-seg { padding:7px 12px; }
     #asset-actions { display:none; gap:8px; margin:0 0 14px; }
   </style>
 </head>
@@ -148,6 +152,7 @@
     <div id="main-content" class="hidden">
       <h1 id="asset-title" style="font-size:20px;margin-bottom:16px">Strategic Asset Intelligence Center</h1>
       <div id="cache-banner" style="display:none;margin:-4px 0 14px;padding:10px 14px;border-radius:10px;background:#fff7e0;border:1px solid #efb41d;color:#6b4e00;font-size:12.5px;line-height:1.5"></div>
+      <div id="source-note" style="display:none;margin:-4px 0 14px;padding:8px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);color:var(--text-muted);font-size:12.5px;line-height:1.5"></div>
       <div id="asset-actions"><button type="button" class="me-btn" id="watch-toggle">☆ Watch</button><button type="button" class="me-btn" id="trade-shortcut">🎮 Practice trade</button></div>
 
       <!-- ========== MARKET VIEW ========== -->
@@ -958,6 +963,50 @@
             healthy sign; growth that is slowing is an early warning even while it is still positive; a rebound
             after a down quarter is worth confirming with the next result. "Turnaround" means profit moved from a
             loss to a gain, where a percentage isn't meaningful.</div>
+          </div>
+        </details>
+
+        <details class="glossary-item">
+          <summary>Short selling (and "cover")</summary>
+          <div class="glossary-body">
+            Selling shares you don't own, hoping to buy them back cheaper. If the price falls you keep the
+            difference; if it rises you pay it. In Mock trading you <b>Short</b> to open and <b>Cover</b> to close.
+            <div class="g-read"><b>How it works here:</b> the sale value is set aside from your own cash as
+            collateral (shown as "set aside" in your game summary), and nothing is credited up front. When you
+            cover, the profit or loss is settled in cash and the collateral is released. Your loss can never be
+            larger than the collateral (the buy-back price counts for at most double your entry price). A short
+            has no time limit and no borrowing fee in this game. In real markets, shorting for delivery is
+            restricted for most retail investors, so treat this as a learning tool.</div>
+          </div>
+        </details>
+
+        <details class="glossary-item">
+          <summary>Limit order, market order and AMO</summary>
+          <div class="glossary-body">
+            A <b>market order</b> trades right now at the going price. A <b>limit order</b> trades only at your
+            price or better: a buy limit below the market waits for the price to fall to it. An <b>AMO</b>
+            (after-market order) is an order placed while the market is closed; it runs at the next open.
+            <div class="g-read"><b>How it works here:</b> a market AMO fills at the next session's opening price.
+            A limit AMO fills at the open if the open is already as good as your limit, otherwise at your limit
+            if the day reaches it. "Day" orders last one session; "good till" orders stay open until the date
+            you choose. Waiting orders are watched while the app is open; if it was closed, the next time you
+            open it the app looks at each missed day's open, high and low and fills at your price (or the open,
+            if the price jumped past it).</div>
+          </div>
+        </details>
+
+        <details class="glossary-item">
+          <summary>Stop-loss, target, trailing stop and sell date</summary>
+          <div class="glossary-body">
+            Standing instructions you attach to a position so you don't have to watch it. A <b>target</b> sells
+            when the price rises to a level you like; a <b>stop-loss</b> sells when it falls to a level you
+            won't accept; a <b>trailing stop</b> follows the best price so far and sells if the price falls a
+            chosen percentage from it (it only moves in your favour); a <b>sell date</b> sells at that day's
+            closing price. For a short, the directions are reversed.
+            <div class="g-read"><b>Cautious assumptions:</b> if a stop and a target are both reached in one day,
+            the stop counts. If the price opens beyond your level, the fill is at the open, not your level. A
+            trailing stop follows highs from earlier days. These checks replay daily prices, so they are
+            approximate and cannot know the order of events inside a day.</div>
           </div>
         </details>
 
