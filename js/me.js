@@ -111,28 +111,61 @@ const Me = (() => {
   // Everything the order ticket needs to know before the button is enabled.
   // The trade engine itself is the validator, so the screen can never accept
   // an order the engine (and the database rules) would refuse.
-  function checkTicket(t, acct, quote, nowMs) {
-    const out = { ok: false, text: '', value: 0, fees: 0, cashAfter: null, max: 0 };
-    if (!acct) return Object.assign(out, { text: 'Start a game first.' });
-    if (!t.symbol) return Object.assign(out, { text: 'Enter a symbol.' });
-    if (!quote) return Object.assign(out, { text: 'Tap "Get price" to load a live price.' });
-    const key = MockTrade.posKey({ symbol: t.symbol, product: t.product });
-    const held = acct.positions[key] ? acct.positions[key].qty : 0;
-    out.max = t.side === 'BUY' ? MockTrade.maxBuyQty(acct.cash, quote.price, t.product) : held;
-    if (t.product === 'MIS' && !MockTrade.canTradeIntraday(nowMs, quote.time)) {
-      return Object.assign(out, { text: 'Intraday orders are open 9:15 am to 3:20 pm IST on trading days.' });
-    }
+  // Everything the order ticket needs to know before the button is enabled. The trade
+  // engine itself is the validator (applyOrder), so the screen can never accept an order
+  // the engine (and the database rules) would refuse.
+  function checkTicket(t, account, quote, nowMs) {
+    const out = { ok: false, text: '', value: 0, fees: 0, cashAfter: null, lockedAfter: 0, max: 0, plan: null, decision: null, ref: null, margin: 0, label: 'Place order' };
+    const fail = (text) => Object.assign(out, { text });
+    if (!account) return fail('Start a game first.');
+    if (!t.symbol) return fail('Enter a symbol.');
+    if (!quote) return fail('Tap "Get price" to load a live price.');
+    const today = MockTrade.ist(nowMs).date;
+    const held = (key) => (account.positions[key] ? account.positions[key].qty : 0);
+    const free = MockTrade.availableCash(account);
+    out.max = t.side === 'BUY' || t.side === 'SHORT'
+      ? MockTrade.maxBuyQty(free, quote.price)
+      : t.side === 'SELL' ? held(t.legacy ? t.symbol + ':MIS' : t.symbol) : held(t.symbol + ':SHORT');
     const qty = Number(t.qty);
-    if (!t.qty || !Number.isInteger(qty) || qty < 1) return Object.assign(out, { text: 'Enter a whole number of shares.' });
-    try {
-      const r = MockTrade.applyOrder(acct, { symbol: t.symbol, side: t.side, qty, price: quote.price, product: t.product });
-      return Object.assign(out, { ok: true, value: r.value, fees: r.fees, cashAfter: r.cash });
-    } catch (e) {
-      return Object.assign(out, { text: e.message });
+    if (!t.qty || !Number.isInteger(qty) || qty < 1) return fail('Enter a whole number of shares.');
+    if (t.type === 'LIMIT') {
+      const e = MockTrade.validateLimit(t.side, t.limit, quote.price);
+      if (e) return fail(e);
     }
+    if (t.gtt) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(t.till || '')) return fail('Pick the date the order stays open till.');
+      if (t.till < today) return fail('That date has already passed.');
+      if (t.till > MockTrade.addDays(today, 365)) return fail('An order can stay open for at most a year.');
+    }
+    const decision = MockTrade.planOrder({ side: t.side, type: t.type, limit: t.limit, practice: t.practice || t.legacy }, quote, nowMs);
+    const price = decision.mode === 'now' ? decision.price : t.type === 'LIMIT' ? Number(t.limit) : quote.price;
+    let plan = null;
+    if (t.plan && (t.side === 'BUY' || t.side === 'SHORT')) {
+      plan = {};
+      if (t.stop !== '' && t.stop != null) plan.stop = Number(t.stop);
+      if (t.target !== '' && t.target != null) plan.target = Number(t.target);
+      if (t.trail !== '' && t.trail != null) plan.trailPct = Number(t.trail);
+      if (t.sellOn) plan.sellOn = String(t.sellOn);
+      const err = MockTrade.validateExit(t.side === 'SHORT' ? 'SHORT' : 'LONG', price, plan, today);
+      if (err) return fail(err);
+    }
+    try {
+      const r = MockTrade.applyOrder(account, { symbol: t.symbol, side: t.side, qty, price, product: t.legacy ? 'MIS' : 'CNC' });
+      Object.assign(out, { value: r.value, fees: r.fees, cashAfter: r.cash, lockedAfter: r.locked, margin: t.side === 'BUY' || t.side === 'SHORT' ? r.value : 0 });
+    } catch (e) {
+      return fail(e.message);
+    }
+    const word = { BUY: 'Buy', SELL: 'Sell', SHORT: 'Short', COVER: 'Cover' }[t.side];
+    out.label = decision.mode === 'now' ? word + ' ' + qty + ' ' + t.symbol : decision.amo ? 'Place AMO ' + word.toLowerCase() + ' order' : 'Place limit ' + word.toLowerCase() + ' order';
+    return Object.assign(out, { ok: true, decision, plan, ref: price });
   }
 
   // ------------------------------- shared pieces -------------------------------
+  // When Yahoo can't be reached the prices come from Google Finance, which is
+  // delayed and may not say when a price was last traded. Say so on screen.
+  const viaGoogle = () => typeof DataService !== 'undefined' && DataService.lastQuoteSource && DataService.lastQuoteSource() === 'google';
+  const viaNote = () => (viaGoogle() ? ' Prices are from Google Finance (about 20 minutes delayed) because Yahoo Finance could not be reached.' : '');
+
   function priceCell(q) {
     if (!q) return '<div class="me-price me-flat">—</div><div class="me-chg me-flat">no price</div>';
     const chg = q.changePct == null ? '' : '<div class="me-chg ' + tone(q.changePct) + '">' + sgn(q.changePct) + '%</div>';
@@ -214,7 +247,7 @@ const Me = (() => {
       '<div id="me-w-msg"></div></div>' +
       '<div class="me-card">' +
       (wItems.length
-        ? '<div class="me-toolbar"><span class="me-note-line">' + (newest ? 'Prices as of ' + esc(clock(newest)) + '. May be delayed.' : 'Loading prices…') + '</span>' +
+        ? '<div class="me-toolbar"><span class="me-note-line">' + (newest ? 'Prices as of ' + esc(clock(newest)) + '. May be delayed.' : Object.keys(quotes).length ? 'Prices loaded.' : 'Loading prices…') + esc(viaNote()) + '</span>' +
           '<span><select id="me-w-sort" aria-label="Sort"><option value="added"' + (wSort === 'added' ? ' selected' : '') + '>Order added</option>' +
           '<option value="chg"' + (wSort === 'chg' ? ' selected' : '') + '>Biggest mover</option><option value="az"' + (wSort === 'az' ? ' selected' : '') + '>A to Z</option></select> ' +
           '<button class="me-btn" data-act="watch-refresh">Refresh</button></span></div>' + rows
@@ -305,7 +338,7 @@ const Me = (() => {
             '<td class="' + tone(r.pnl) + '">' + sgn(r.pnl, 0) + '<br><small>' + sgn(r.pnlPct, 1) + '%</small></td><td>' + fmt(r.weight, 1) + '%</td>' +
             '<td class="me-rowbtns"><button class="me-btn ghost" data-act="hold-edit" aria-label="Edit ' + esc(r.symbol) + '">✎</button>' +
             '<button class="me-btn ghost" data-act="hold-remove" aria-label="Remove ' + esc(r.symbol) + '">✕</button></td></tr>').join('') +
-          '</tbody></table></div><div class="me-note-line">Prices come from Yahoo Finance and may be delayed. Weights use current value.</div></div>'
+          '</tbody></table></div><div class="me-note-line">' + (viaGoogle() ? 'Prices are from Google Finance (about 20 minutes delayed) because Yahoo Finance could not be reached.' : 'Prices come from Yahoo Finance and may be delayed.') + ' Weights use current value.</div></div>'
         : '');
   }
 
@@ -337,59 +370,136 @@ const Me = (() => {
   }
 
   // ------------------------------- mock trading -------------------------------
+  // Delivery-style only: Buy, Sell, Short, Cover. Orders are Market or Limit; a limit
+  // order that isn't marketable, and any order placed while the market is closed (an
+  // AMO), waits and fills later. Positions can carry automatic exits (target, stop,
+  // trailing stop, sell date). Nothing runs while the app is closed: each time it
+  // opens, runAutomation() replays the daily bars since the order or exit was set.
+  const SIDE_WORD = { BUY: 'Buy', SELL: 'Sell', SHORT: 'Short', COVER: 'Cover' };
+  const SIDE_PAST = { BUY: 'Bought', SELL: 'Sold', SHORT: 'Shorted', COVER: 'Covered' };
+  const REASON_TEXT = { target: 'target reached', stop: 'stop-loss hit', date: 'sell date reached' };
+  const REASON_NOTE = { target: 'Target hit', stop: 'Stop-loss hit', date: 'Sell date reached' };
+  const SIDE_HINT = {
+    BUY: '',
+    SELL: 'Sell shares you own.',
+    SHORT: "Short sell: borrow and sell shares you don't own, hoping to buy them back cheaper. The sale value is set aside from your own cash as collateral, and your loss can never be more than that.",
+    COVER: 'Cover: buy back shares you shorted. Profit or loss is settled in cash and the collateral is released.'
+  };
+
   let acct = null;
   let orders = [];
-  let ticket = { symbol: '', side: 'BUY', product: 'CNC', qty: '' };
+  let exits = [];
+  let waiting = [];
+  const exitState = {}; // exit id -> { stop, extreme } from the last check, for display
+  let ticket = blankTicket('');
   let ticketQuote = null;
-  let sqBusy = false;
-  // The last square-off notice. Kept in memory (not just on screen) because the
-  // panel is redrawn right after a refresh, and the player must still see it.
-  let sqNotice = null; // { html, at }
+  let autoBusy = false;
+  let autoNotice = null; // { lines: [], at } kept in memory: the panel is redrawn right after a refresh
+  let exitEditKey = null;
+
+  function blankTicket(sym) {
+    return { symbol: sym || '', side: 'BUY', qty: '', type: 'MARKET', limit: '', gtt: false, till: '', practice: false, legacy: false, plan: false, stop: '', target: '', trail: '', sellOn: '' };
+  }
+
+  const barsCache = new Map();
+  async function getBars(sym) {
+    const c = barsCache.get(sym);
+    if (c && Date.now() - c.at < 5 * 60000) return c.bars;
+    try {
+      const bars = await DataService.fetchDailyBars(tk(sym), '6mo');
+      barsCache.set(sym, { bars, at: Date.now() });
+      return bars;
+    } catch (e) {
+      return c ? c.bars : [];
+    }
+  }
+
+  const todayIST = () => MockTrade.ist(Date.now()).date;
+  const fmtDay = (d) => {
+    const t = new Date(d + 'T00:00:00Z');
+    return t.toLocaleDateString('en-IN', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' });
+  };
+  const planFrom = (t) => {
+    const p = {};
+    if (t.stop !== '' && t.stop != null) p.stop = Number(t.stop);
+    if (t.target !== '' && t.target != null) p.target = Number(t.target);
+    if (t.trail !== '' && t.trail != null) p.trailPct = Number(t.trail);
+    if (t.sellOn) p.sellOn = String(t.sellOn);
+    return p;
+  };
+  function exitSummary(x) {
+    const parts = [];
+    if (x.target != null) parts.push('target ' + inr(x.target));
+    if (x.stop != null) parts.push('stop ' + inr(x.stop));
+    if (x.trailPct != null) parts.push('trailing ' + fmt(x.trailPct, 1) + '%');
+    if (x.sellOn) parts.push('sells on ' + fmtDay(x.sellOn));
+    return parts.join(', ');
+  }
+  function describeWaiting(p) {
+    const what = SIDE_WORD[p.side].toUpperCase() + ' ' + fmt(p.qty, 0) + ' ' + p.symbol;
+    const price = p.type === 'LIMIT' ? 'limit ' + inr(p.limitPrice) : 'at market';
+    const life = p.validity === 'DATE' ? 'open till ' + fmtDay(p.validTill) : 'day order';
+    return what + ', ' + price + ', ' + life;
+  }
 
   function tradeShell() {
     $('#me-pane-trade').innerHTML =
-      '<div id="me-t-sq"></div><div id="me-t-summary"></div><div id="me-t-ticket"></div>' +
+      '<div id="me-t-auto"></div><div id="me-t-summary"></div><div id="me-t-ticket"></div><div id="me-t-open"></div>' +
       '<div id="me-t-positions"></div><div id="me-t-orders"></div><div id="me-t-board"></div>';
-    paintSqNotice();
+    paintAutoNotice();
   }
 
-  function paintSqNotice() {
-    const el = $('#me-t-sq');
-    if (el) el.innerHTML = sqNotice && Date.now() - sqNotice.at < 10 * 60000 ? sqNotice.html : '';
+  function paintAutoNotice() {
+    const el = $('#me-t-auto');
+    if (!el) return;
+    el.innerHTML = autoNotice && Date.now() - autoNotice.at < 10 * 60000 ? autoNotice.lines.map((l) => msg('warn', l)).join('') : '';
   }
 
   function startCard() {
     return '<div class="me-card"><h3>🎮 Mock trading</h3>' +
-      '<p class="me-note-line">Practise with virtual money and real prices. Delivery trades fill at the latest traded price at any hour. ' +
-      'Intraday trades are open 9:15 am to 3:20 pm IST on trading days and are squared off automatically at 3:20 pm. Long-only, no shorting. Nothing here is real money or advice.</p>' +
+      '<p class="me-note-line">Practise with virtual money and real prices. You can buy, sell and short sell, and hold for as long as you like. ' +
+      'Orders can be Market or Limit. After hours they become AMO (after-market) orders that run at the next open. ' +
+      'You can attach a stop-loss, a target, a trailing stop or a sell date to any position, and the app sells for you. ' +
+      'Nothing here is real money or advice.</p>' +
       '<div class="me-form"><select id="me-t-bank" aria-label="Starting money">' +
       [100000, 500000, 1000000, 5000000].map((n) => '<option value="' + n + '"' + (n === 1000000 ? ' selected' : '') + '>' + inr(n, 0) + '</option>').join('') +
       '</select><button class="me-btn primary" data-act="game-start">Start game</button></div><div id="me-t-startmsg"></div></div>';
   }
 
+  function priceMap() {
+    const prices = {};
+    if (!acct) return prices;
+    Object.keys(acct.positions).forEach((k) => {
+      const s = MockTrade.parseKey(k).symbol;
+      const c = cachedQuotes([s])[s];
+      if (c) prices[s] = c.price;
+    });
+    return prices;
+  }
+
   function paintSummary() {
     if (!acct) return;
-    const syms = Array.from(new Set(Object.keys(acct.positions).map((k) => MockTrade.parseKey(k).symbol)));
-    const prices = {};
-    syms.forEach((s) => { if (cachedQuotes([s])[s]) prices[s] = cachedQuotes([s])[s].price; });
+    const prices = priceMap();
     const eq = MockTrade.equity(acct, prices);
     const ret = (eq / acct.startingCash - 1) * 100;
     const open = MockTrade.unrealized(acct, prices).reduce((a, r) => a + r.pnl, 0);
+    const free = MockTrade.availableCash(acct);
     $('#me-t-summary').innerHTML =
       '<div class="me-card"><div class="me-toolbar"><h3>🎮 Your game</h3><span>' +
       '<button class="me-btn" data-act="trade-refresh">Refresh prices</button> <button class="me-btn ghost" data-act="game-reset">Reset</button></span></div>' +
       '<div class="me-stats"><div class="me-stat"><div class="k">Total value</div><div class="v">' + inr(eq, 0) + '</div></div>' +
       '<div class="me-stat"><div class="k">Return</div><div class="v ' + tone(ret) + '">' + sgn(ret) + '%</div></div>' +
-      '<div class="me-stat"><div class="k">Cash</div><div class="v">' + inr(acct.cash, 0) + '</div></div>' +
+      '<div class="me-stat"><div class="k">Free cash</div><div class="v">' + inr(free, 0) + '</div></div>' +
       '<div class="me-stat"><div class="k">Open P&amp;L</div><div class="v ' + tone(open) + '">' + sgn(open, 0) + '</div></div></div>' +
-      '<div class="me-note-line">Started with ' + inr(acct.startingCash, 0) + ' · ' + acct.orderCount + ' order' + (acct.orderCount === 1 ? '' : 's') + '</div></div>';
+      '<div class="me-note-line">Started with ' + inr(acct.startingCash, 0) + ', ' + acct.orderCount + ' order' + (acct.orderCount === 1 ? '' : 's') +
+      (acct.locked > 0 ? ', ' + inr(acct.locked, 0) + ' set aside as collateral for shorts' : '') + '.</div></div>';
   }
 
   function marketLine(q) {
-    const open = MockTrade.isMarketOpen(Date.now());
-    const base = open ? 'Market open' : 'Market closed';
-    return '<span class="me-pill ' + (open ? 'on' : 'off') + '">' + base + '</span>' +
-      (q ? ' as of ' + esc(clock(q.time)) + (open ? '' : ' (last trade)') : '');
+    const live = MockTrade.isMarketLive(Date.now(), q ? q.time : 0);
+    return '<span class="me-pill ' + (live ? 'on' : 'off') + '">' + (live ? 'Market open' : 'Market closed') + '</span>' +
+      (q && q.time ? ' as of ' + esc(clock(q.time)) + (live ? '' : ' (last trade)') : '') +
+      (viaGoogle() ? ' · Google Finance, delayed' : '');
   }
 
   function paintTicket() {
@@ -402,38 +512,80 @@ const Me = (() => {
       '<datalist id="me-t-syms">' + known.map((s) => '<option value="' + esc(s) + '"></option>').join('') + '</datalist>' +
       '<button class="me-btn" data-act="tk-get">Get price</button></div>' +
       '<div id="me-t-quote" class="me-quoteline"></div>' +
-      '<div class="me-segs" role="group" aria-label="Side"><button class="me-seg" data-side="BUY">Buy</button><button class="me-seg" data-side="SELL">Sell</button></div>' +
-      '<div class="me-segs" role="group" aria-label="Product"><button class="me-seg" data-product="CNC">Delivery</button><button class="me-seg" data-product="MIS">Intraday</button></div>' +
+      '<div class="me-segs" role="group" aria-label="Side">' + ['BUY', 'SELL', 'SHORT', 'COVER'].map((s) => '<button class="me-seg" data-side="' + s + '">' + SIDE_WORD[s] + '</button>').join('') + '</div>' +
+      '<div id="me-t-hint" class="me-note-line"></div>' +
+      '<div class="me-toolbar"><span class="me-note-line">No. of shares</span><span id="me-t-maxq" class="me-note-line"></span></div>' +
       '<div class="me-form"><input id="me-t-qty" placeholder="Quantity" inputmode="numeric" value="' + esc(ticket.qty) + '" />' +
       '<button class="me-btn" data-act="tk-max">Max</button></div>' +
+      '<div class="me-toolbar"><span class="me-note-line">Price</span><span class="me-segs" role="group" aria-label="Order type" style="margin:0;min-width:170px">' +
+      '<button class="me-seg" data-type="MARKET">Market</button><button class="me-seg" data-type="LIMIT">Limit</button></span></div>' +
+      '<div id="me-t-limitrow" class="me-form"><button class="me-btn" data-act="lim-dec" aria-label="Lower limit price">−</button>' +
+      '<input id="me-t-limit" inputmode="decimal" placeholder="Limit price" value="' + esc(ticket.limit) + '" />' +
+      '<button class="me-btn" data-act="lim-inc" aria-label="Raise limit price">+</button></div>' +
+      '<div id="me-t-closed" class="me-msg warn"></div>' +
+      '<label class="me-check"><input type="checkbox" id="me-t-gtt"' + (ticket.gtt ? ' checked' : '') + ' /> Keep the order open till a date (good till)</label>' +
+      '<div id="me-t-gttrow" class="me-form"><input type="date" id="me-t-till" value="' + esc(ticket.till) + '" /></div>' +
+      '<label class="me-check" id="me-t-planlabel"><input type="checkbox" id="me-t-plan"' + (ticket.plan ? ' checked' : '') + ' /> Add an automatic exit (stop-loss, target, trailing stop, sell date)</label>' +
+      '<div id="me-t-planrow">' +
+      '<div class="me-form"><input id="me-t-stop" inputmode="decimal" placeholder="Stop-loss price" value="' + esc(ticket.stop) + '" />' +
+      '<input id="me-t-target" inputmode="decimal" placeholder="Target price" value="' + esc(ticket.target) + '" /></div>' +
+      '<div class="me-form"><input id="me-t-trail" inputmode="decimal" placeholder="Trailing stop %" value="' + esc(ticket.trail) + '" />' +
+      '<input type="date" id="me-t-sellon" value="' + esc(ticket.sellOn) + '" aria-label="Sell on this date" /></div>' +
+      '<div class="me-note-line">Pick any of these. The sell date sells at that day\'s closing price.</div></div>' +
       '<div id="me-t-preview" class="me-preview"></div>' +
       '<button id="me-t-place" class="me-btn wide" data-act="tk-place">Place order</button>' +
       '<div id="me-t-msg"></div></div>';
     updateTicketUI();
   }
 
+  const show2 = (sel, on) => { const e = $(sel); if (e) e.style.display = on ? '' : 'none'; };
+
   function updateTicketUI() {
     if (!$('#me-t-ticket') || !acct) return;
     const now = Date.now();
     $$('[data-side]').forEach((b) => b.classList.toggle('active', b.dataset.side === ticket.side));
-    $$('[data-product]').forEach((b) => b.classList.toggle('active', b.dataset.product === ticket.product));
+    $$('[data-type]').forEach((b) => b.classList.toggle('active', b.dataset.type === ticket.type));
+    const opens = ticket.side === 'BUY' || ticket.side === 'SHORT';
+    const hint = $('#me-t-hint');
+    if (hint) hint.textContent = ticket.legacy ? 'This is an old intraday position. It can only be sold.' : SIDE_HINT[ticket.side];
+    show2('#me-t-limitrow', ticket.type === 'LIMIT');
+    show2('#me-t-gttrow', ticket.gtt);
+    show2('#me-t-planlabel', opens);
+    show2('#me-t-planrow', opens && ticket.plan);
     const q = $('#me-t-quote');
     if (q) q.innerHTML = ticketQuote ? '<b>' + esc(ticket.symbol) + '</b> ' + inr(ticketQuote.price) +
       (ticketQuote.changePct == null ? '' : ' <span class="' + tone(ticketQuote.changePct) + '">' + sgn(ticketQuote.changePct) + '%</span>') + ' · ' + marketLine(ticketQuote)
       : marketLine(null);
     const chk = checkTicket(ticket, acct, ticketQuote, now);
+    const closed = ticketQuote && !MockTrade.isMarketLive(now, ticketQuote.time);
+    const cl = $('#me-t-closed');
+    if (cl) {
+      cl.style.display = closed && !ticket.legacy ? '' : 'none';
+      cl.innerHTML = ticket.type === 'LIMIT'
+        ? 'The market is closed, so this becomes an <b>AMO</b> (after-market order). It runs at the next open and fills at your limit price or better.'
+        : 'The market is closed, so this becomes an <b>AMO</b> (after-market order) and runs at the next open. ' +
+          '<label class="me-check"><input type="checkbox" id="me-t-practice"' + (ticket.practice ? ' checked' : '') + ' /> Trade now at the last price instead (practice)</label>';
+    }
+    const mx = $('#me-t-maxq');
+    if (mx) mx.textContent = ticketQuote ? 'Max qty ' + chk.max : '';
     const prev = $('#me-t-preview');
     if (prev) {
-      prev.innerHTML = chk.ok
-        ? (ticket.side === 'BUY' ? 'Cost ' : 'You receive ') + '<b>' + inr(chk.value) + '</b>' + (chk.fees ? ' + ' + inr(chk.fees) + ' brokerage' : '') +
-          ' · cash after <b>' + inr(chk.cashAfter) + '</b>'
-        : esc(chk.text) + (chk.max ? ' <span class="me-note-line">(up to ' + chk.max + ')</span>' : '');
+      if (!chk.ok) prev.innerHTML = esc(chk.text);
+      else if (chk.decision.mode === 'queue') {
+        prev.innerHTML = chk.decision.amo
+          ? 'AMO: runs at the next market open. ' + (ticket.type === 'LIMIT' ? 'Fills at ' + inr(chk.ref) + ' or better.' : 'Fills at that day\'s opening price.')
+          : 'Waits until the price reaches <b>' + inr(chk.ref) + '</b>. ' + (ticket.gtt ? 'Open till ' + esc(fmtDay(ticket.till)) + '.' : 'Valid for today only, and only while this app is open.');
+        prev.innerHTML += ' Margin needed about <b>' + inr(chk.margin) + '</b>, free cash ' + inr(MockTrade.availableCash(acct)) + '.';
+      } else {
+        prev.innerHTML = (ticket.side === 'BUY' ? 'Cost ' : ticket.side === 'SELL' ? 'You receive ' : ticket.side === 'SHORT' ? 'Collateral set aside ' : 'Collateral released ') +
+          '<b>' + inr(chk.value) + '</b>' + (chk.fees ? ' + ' + inr(chk.fees) + ' brokerage' : '') + ' · free cash after <b>' + inr(MockTrade.availableCash({ cash: chk.cashAfter, locked: chk.lockedAfter })) + '</b>';
+      }
     }
     const place = $('#me-t-place');
     if (place) {
       place.disabled = !chk.ok;
-      place.className = 'me-btn wide ' + (ticket.side === 'BUY' ? 'buy' : 'sell');
-      place.textContent = chk.ok ? (ticket.side === 'BUY' ? 'Buy ' : 'Sell ') + ticket.qty + ' ' + ticket.symbol + (ticket.product === 'MIS' ? ' (intraday)' : '') : 'Place order';
+      place.className = 'me-btn wide ' + (ticket.side === 'BUY' || ticket.side === 'COVER' ? 'buy' : 'sell');
+      place.textContent = chk.ok ? chk.label : 'Place order';
     }
   }
 
@@ -451,38 +603,63 @@ const Me = (() => {
     const q = $('#me-t-quote');
     if (q) q.textContent = 'Fetching price…';
     ticketQuote = await freshQuote(ticket.symbol);
+    if (ticketQuote && ticket.type === 'LIMIT' && !ticket.limit) ticket.limit = ticketQuote.price.toFixed(2);
+    if (ticketQuote && $('#me-t-limit') && !$('#me-t-limit').value) $('#me-t-limit').value = ticket.limit;
     updateTicketUI();
     if (!ticketQuote && out) out.innerHTML = msg('err', "Couldn't get a price for " + ticket.symbol + '. Check the symbol, or try again in a moment.');
+  }
+
+  function paintOpenOrders() {
+    const el = $('#me-t-open');
+    if (!el) return;
+    el.innerHTML = waiting.length
+      ? '<div class="me-card"><h3>Open orders <span class="me-count">' + waiting.length + '</span></h3>' +
+        waiting.map((p) =>
+          '<div class="me-row" data-id="' + esc(p.id) + '"><div class="me-row-main"><div class="me-sym">' + esc(p.symbol) +
+          ' <span class="me-pill ' + (p.amo ? 'mis' : 'off') + '">' + (p.amo ? 'AMO' : 'Waiting') + '</span></div>' +
+          '<div class="me-name">' + esc(describeWaiting(p)) + (p.plan ? ', with an automatic exit' : '') + '</div></div>' +
+          '<div class="me-actions"><button class="me-btn" data-act="pend-cancel">Cancel</button></div></div>').join('') +
+        '<div class="me-note-line">These are checked while this app is open. If it was closed, the next time you open it the app looks at the days it missed and fills at your price, or at the open if the price jumped past it.</div></div>'
+      : '';
   }
 
   function paintPositions() {
     const el = $('#me-t-positions');
     if (!el || !acct) return;
-    const prices = {};
-    Object.keys(acct.positions).forEach((k) => {
-      const s = MockTrade.parseKey(k).symbol;
-      const c = cachedQuotes([s])[s];
-      if (c) prices[s] = c.price;
-    });
-    const rows = MockTrade.unrealized(acct, prices);
+    const rows = MockTrade.unrealized(acct, priceMap());
     el.innerHTML = '<div class="me-card"><h3>Positions</h3>' + (rows.length
-      ? rows.map((r) =>
-          '<div class="me-row" data-key="' + esc(r.key) + '"><div class="me-row-main"><div class="me-sym">' + esc(r.symbol) +
-          ' <span class="me-pill ' + (r.product === 'MIS' ? 'mis' : 'off') + '">' + (r.product === 'MIS' ? 'Intraday' : 'Delivery') + '</span></div>' +
-          '<div class="me-name">' + fmt(r.qty, 0) + ' × ' + fmt(r.avgPrice) + (r.priced ? '' : ' · no live price') + '</div></div>' +
-          '<div class="me-px"><div class="me-price">' + inr(r.last) + '</div><div class="me-chg ' + tone(r.pnl) + '">' + sgn(r.pnl, 0) + ' (' + sgn(r.pnlPct, 1) + '%)</div></div>' +
-          '<div class="me-actions"><button class="me-btn" data-act="pos-sell">Sell</button></div></div>').join('')
-      : '<div class="me-empty">No open positions. Use the ticket above to place your first order.</div>') + '</div>';
+      ? rows.map((r) => {
+          const x = r.kind === 'LEGACY' ? null : exits.find((e) => e.symbol === r.symbol && e.side === (r.kind === 'SHORT' ? 'SHORT' : 'LONG'));
+          const st = x && exitState[x.id] && exitState[x.id].stop != null && x.trailPct != null ? ' (stop now ' + inr(exitState[x.id].stop) + ')' : '';
+          const editing = exitEditKey === r.key && r.kind !== 'LEGACY';
+          return '<div class="me-row" data-key="' + esc(r.key) + '"><div class="me-row-main"><div class="me-sym">' + esc(r.symbol) +
+            ' <span class="me-pill ' + (r.kind === 'SHORT' ? 'mis' : 'off') + '">' + (r.kind === 'SHORT' ? 'Short' : r.kind === 'LEGACY' ? 'Old intraday' : 'Long') + '</span></div>' +
+            '<div class="me-name">' + fmt(r.qty, 0) + ' × ' + fmt(r.avgPrice) + (r.priced ? '' : ' · no live price') + '</div>' +
+            (x ? '<div class="me-name">Auto-exit: ' + esc(exitSummary(x)) + esc(st) + '</div>' : '') + '</div>' +
+            '<div class="me-px"><div class="me-price">' + inr(r.last) + '</div><div class="me-chg ' + tone(r.pnl) + '">' + sgn(r.pnl, 0) + ' (' + sgn(r.pnlPct, 1) + '%)</div></div>' +
+            '<div class="me-actions"><button class="me-btn" data-act="pos-close">' + (r.kind === 'SHORT' ? 'Cover' : 'Sell') + '</button>' +
+            (r.kind === 'LEGACY' ? '' : '<button class="me-btn" data-act="exit-open">' + (x ? 'Edit auto-exit' : 'Auto-exit') + '</button>') + '</div>' +
+            (editing
+              ? '<div class="me-exitform" style="grid-column:1 / -1"><div class="me-form"><input id="me-x-stop" inputmode="decimal" placeholder="Stop-loss price" value="' + esc(x && x.stop != null ? x.stop : '') + '" />' +
+                '<input id="me-x-target" inputmode="decimal" placeholder="Target price" value="' + esc(x && x.target != null ? x.target : '') + '" /></div>' +
+                '<div class="me-form"><input id="me-x-trail" inputmode="decimal" placeholder="Trailing stop %" value="' + esc(x && x.trailPct != null ? x.trailPct : '') + '" />' +
+                '<input type="date" id="me-x-sellon" aria-label="Sell on this date" value="' + esc(x && x.sellOn ? x.sellOn : '') + '" /></div>' +
+                '<div class="me-form"><button class="me-btn primary" data-act="exit-save">Save</button>' + (x ? '<button class="me-btn" data-act="exit-remove">Remove</button>' : '') +
+                '<button class="me-btn ghost" data-act="exit-close">Close</button></div><div id="me-x-msg"></div></div>'
+              : '') + '</div>';
+        }).join('')
+      : '<div class="me-empty">No open positions. Use the ticket above to place your first order.</div>') +
+      '<div class="me-note-line">Automatic exits sell (or buy back, for a short) your whole position, and are checked while this app is open and replayed from daily prices when you come back.</div></div>';
   }
 
   function paintOrders() {
     const el = $('#me-t-orders');
     if (!el) return;
     el.innerHTML = '<div class="me-card"><h3>Recent orders</h3>' + (orders.length
-      ? '<div class="me-scroll"><table class="data-table me-table"><thead><tr><th>When (IST)</th><th>Order</th><th>Price</th><th>Fees</th></tr></thead><tbody>' +
+      ? '<div class="me-scroll"><table class="data-table me-table"><thead><tr><th>When (IST)</th><th>Order</th><th>Price</th><th>Note</th></tr></thead><tbody>' +
         orders.slice(0, 15).map((o) =>
-          '<tr><td>' + esc(when(o.ts)) + '</td><td class="' + (o.side === 'BUY' ? 'me-up' : 'me-down') + '"><b>' + esc(o.side) + '</b> ' +
-          esc(o.symbol) + ' × ' + fmt(o.qty, 0) + (o.product === 'MIS' ? ' <small>intraday</small>' : '') + '</td><td>' + fmt(o.price) + '</td><td>' + (o.fees ? fmt(o.fees) : '—') + '</td></tr>').join('') +
+          '<tr><td>' + esc(when(o.ts)) + '</td><td class="' + (o.side === 'BUY' || o.side === 'COVER' ? 'me-up' : 'me-down') + '"><b>' + esc(o.side) + '</b> ' +
+          esc(o.symbol) + ' × ' + fmt(o.qty, 0) + '</td><td>' + fmt(o.price) + '</td><td>' + esc(o.note || (o.fees ? 'brokerage ' + fmt(o.fees) : '')) + '</td></tr>').join('') +
         '</tbody></table></div>'
       : '<div class="me-empty">No orders yet.</div>') + '</div>';
   }
@@ -506,25 +683,38 @@ const Me = (() => {
       '<div class="me-note-line">Scores are self-reported. The database checks that each trade adds up, but it cannot verify market prices, so treat this as friendly competition.</div></div>';
   }
 
+  async function loadTradeState() {
+    acct = await Vault.mock.account();
+    if (!acct) return false;
+    const [o, h, w, x, p] = await Promise.all([
+      Vault.mock.orders(60), Vault.holdings.list().catch(() => []), Vault.watchlist.list().catch(() => []),
+      Vault.mock.list('exits').catch(() => []), Vault.mock.list('pending').catch(() => [])
+    ]);
+    orders = o; pItems = h; wItems = w; exits = x; waiting = p;
+    return true;
+  }
+
+  function paintTrade() {
+    paintSummary(); paintTicket(); paintOpenOrders(); paintPositions(); paintOrders();
+  }
+
   async function renderTrade() {
     const t = ++token.trade;
     const pane = $('#me-pane-trade');
     try {
-      acct = await Vault.mock.account();
+      const has = await loadTradeState();
       if (t !== token.trade) return;
-      if (!acct) {
+      if (!has) {
         pane.innerHTML = startCard();
         return;
       }
-      const [o, h, w] = await Promise.all([Vault.mock.orders(60), Vault.holdings.list().catch(() => []), Vault.watchlist.list().catch(() => [])]);
-      if (t !== token.trade) return;
-      orders = o; pItems = h; wItems = w;
       if (!ticket.symbol) {
         const cur = currentTicker();
         if (cur) ticket.symbol = cur;
       }
       tradeShell();
-      paintSummary(); paintTicket(); paintPositions(); paintOrders(); paintBoard(null);
+      paintTrade();
+      paintBoard(null);
       await refreshTradeQuotes(false, t);
     } catch (e) {
       if (t === token.trade) pane.innerHTML = errorCard(e, 'trade');
@@ -535,59 +725,109 @@ const Me = (() => {
     const mine = t || token.trade;
     if (!acct) return;
     const syms = Array.from(new Set(Object.keys(acct.positions).map((k) => MockTrade.parseKey(k).symbol).concat(ticket.symbol ? [ticket.symbol] : [])));
-    if (!syms.length) return;
-    const res = await getQuotes(syms, force);
-    if (mine !== token.trade || tab !== 'trade') return;
-    if (ticket.symbol && res[ticket.symbol]) ticketQuote = res[ticket.symbol];
-    paintSummary(); paintPositions(); updateTicketUI();
-    await autoSquareOff();
+    if (syms.length) {
+      const res = await getQuotes(syms, force);
+      if (mine !== token.trade || tab !== 'trade') return;
+      if (ticket.symbol && res[ticket.symbol]) ticketQuote = res[ticket.symbol];
+      paintSummary(); paintPositions(); updateTicketUI();
+    }
+    await runAutomation();
   }
 
-  // Closes intraday positions that are past their time. A position still open
-  // after 3:20 pm is closed at the live price; one carried past its trading day
-  // is closed at THAT day's closing price, so waiting overnight to see the gap
-  // never helps. If a needed price can't be fetched, nothing is closed and it
-  // is tried again on the next refresh.
-  async function autoSquareOff() {
-    if (sqBusy || !acct) return;
-    const due = MockTrade.dueSquareOffs(acct, orders, Date.now());
-    if (!due.length) return;
-    sqBusy = true;
-    const done = [];
-    const failed = [];
+  // ---- automation: waiting orders first (they may open positions), then exits ----
+  function toast(text) {
+    if (typeof document === 'undefined') return;
+    let el = $('#me-toast');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'me-toast';
+      el.style.cssText = 'position:fixed;left:12px;right:12px;bottom:78px;z-index:60;background:#1b1f3b;color:#fff;padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.5;box-shadow:0 8px 24px rgba(0,0,0,.3);cursor:pointer';
+      el.addEventListener('click', () => { el.style.display = 'none'; select('trade'); if (typeof App !== 'undefined') App.showView('me'); });
+      document.body.appendChild(el);
+    }
+    el.textContent = text + ' Tap to open Mock trading.';
+    el.style.display = 'block';
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => { el.style.display = 'none'; }, 15000);
+  }
+
+  async function runAutomation() {
+    if (autoBusy) return;
+    autoBusy = true;
+    const lines = [];
     try {
-      for (const d of due) {
-        let price = null;
-        if (d.reason === 'stale' && d.openDate) {
-          try {
-            const c = await DataService.fetchDailyClose(tk(d.symbol), d.openDate);
-            if (c && c.close > 0) price = c.close;
-          } catch (e) { /* fall through */ }
-        }
-        if (price == null) {
-          const q = await freshQuote(d.symbol);
-          if (q) price = q.price;
-        }
-        if (price == null) { failed.push(d.symbol); continue; }
-        try {
-          await Vault.mock.trade({ symbol: d.symbol, side: 'SELL', qty: d.qty, price, product: 'MIS' });
-          done.push(d.symbol + ' ' + fmt(d.qty, 0) + ' @ ' + inr(price));
-        } catch (e) {
-          failed.push(d.symbol);
+      if (!acct) acct = await Vault.mock.account();
+      if (!acct) return;
+      exits = await Vault.mock.list('exits');
+      waiting = await Vault.mock.list('pending');
+      if (!exits.length && !waiting.length) return;
+      const symbols = Array.from(new Set(exits.concat(waiting).map((x) => x.symbol)));
+      let quotes = {};
+      try { quotes = await getQuotes(symbols, true); } catch (e) { /* bars alone can still settle past days */ }
+      const bars = {};
+      await Promise.all(symbols.map(async (s) => { bars[s] = await getBars(s); }));
+      const now = Date.now();
+      const live = (s) => (quotes[s] ? { price: quotes[s].price, time: quotes[s].time } : null);
+
+      for (const p of waiting.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))) {
+        const res = MockTrade.evaluatePending(p, bars[p.symbol], live(p.symbol), now);
+        if (res.fill) {
+          lines.push(await fillWaiting(p, res.fill));
+        } else if (res.expired) {
+          await Vault.mock.remove('pending', p.id);
+          lines.push('Your order to ' + describeWaiting(p) + ' expired without filling.');
         }
       }
-    } finally {
-      sqBusy = false;
-    }
-    if (done.length) {
       acct = await Vault.mock.account();
-      orders = await Vault.mock.orders(60);
-      paintSummary(); paintPositions(); paintOrders(); updateTicketUI();
-      sqNotice = { at: Date.now(), html: msg('warn', 'Intraday positions squared off: ' + done.join(', ') + '.' + (failed.length ? ' Still open (no price yet): ' + failed.join(', ') + '.' : '')) };
-      paintSqNotice();
-    } else if (failed.length) {
-      sqNotice = { at: Date.now(), html: msg('warn', 'Intraday positions are due to be squared off (' + failed.join(', ') + ') but a price could not be fetched. Trying again shortly.') };
-      paintSqNotice();
+      exits = await Vault.mock.list('exits');
+
+      for (const x of exits) {
+        const key = x.side === 'SHORT' ? x.symbol + ':SHORT' : x.symbol;
+        const pos = acct.positions[key];
+        if (!pos) { await Vault.mock.remove('exits', x.id); continue; }
+        const res = MockTrade.evaluateExit(x, bars[x.symbol], live(x.symbol), now);
+        exitState[x.id] = { stop: res.stop, extreme: res.extreme };
+        if (!res.fire) continue;
+        const side = x.side === 'SHORT' ? 'COVER' : 'SELL';
+        try {
+          await Vault.mock.trade({ symbol: x.symbol, side, qty: pos.qty, price: res.fire.price, product: 'CNC', note: REASON_NOTE[res.fire.reason] },
+            { remove: [{ col: 'exits', id: x.id }] });
+          lines.push(SIDE_PAST[side] + ' ' + fmt(pos.qty, 0) + ' ' + x.symbol + ' at ' + inr(res.fire.price) + ' (' + REASON_TEXT[res.fire.reason] + ').');
+        } catch (e) {
+          if (e.code !== 'already-done') lines.push('Could not run the automatic exit on ' + x.symbol + ': ' + e.message);
+        }
+        acct = await Vault.mock.account();
+      }
+    } finally {
+      autoBusy = false;
+    }
+    if (!lines.length) { paintPositions(); return; }
+    autoNotice = { lines, at: Date.now() };
+    acct = await Vault.mock.account();
+    orders = await Vault.mock.orders(60);
+    exits = await Vault.mock.list('exits');
+    waiting = await Vault.mock.list('pending');
+    if ($('#me-t-summary')) { paintAutoNotice(); paintSummary(); paintOpenOrders(); paintPositions(); paintOrders(); updateTicketUI(); }
+    toast(lines[0] + (lines.length > 1 ? ' (+' + (lines.length - 1) + ' more)' : ''));
+  }
+
+  async function fillWaiting(p, fill) {
+    const label = (p.amo ? 'AMO' : 'Limit order') + ': ';
+    const order = { symbol: p.symbol, side: p.side, qty: p.qty, price: fill.price, product: 'CNC', note: p.amo ? 'AMO' : 'Limit' };
+    const extras = { remove: [{ col: 'pending', id: p.id }] };
+    let skipped = '';
+    if (p.plan && (p.side === 'BUY' || p.side === 'SHORT')) {
+      const x = MockTrade.exitFromPlan(p.plan, p.side, p.symbol, fill.price, fill.date);
+      if (x.exit) extras.save = [{ col: 'exits', id: p.symbol + ':' + x.exit.side, data: x.exit }];
+      else if (x.skipped) skipped = ' Its automatic exit was not set: ' + x.skipped;
+    }
+    try {
+      await Vault.mock.trade(order, extras);
+      return label + SIDE_PAST[p.side] + ' ' + fmt(p.qty, 0) + ' ' + p.symbol + ' at ' + inr(fill.price) + '.' + skipped;
+    } catch (e) {
+      if (e.code === 'already-done') return label + describeWaiting(p) + ' was already handled.';
+      await Vault.mock.remove('pending', p.id);
+      return label + 'could not run (' + e.message + ') so it was cancelled: ' + describeWaiting(p) + '.';
     }
   }
 
@@ -603,20 +843,80 @@ const Me = (() => {
       const moved = ticketQuote && Math.abs(fresh.price / ticketQuote.price - 1) > 0.002;
       const prevPrice = ticketQuote ? ticketQuote.price : fresh.price;
       ticketQuote = fresh;
-      const chk = checkTicket(ticket, acct, fresh, Date.now());
+      const now = Date.now();
+      const today = MockTrade.ist(now).date;
+      const chk = checkTicket(ticket, acct, fresh, now);
       if (!chk.ok) throw new Error(chk.text);
-      const order = { symbol: ticket.symbol, side: ticket.side, qty: Number(ticket.qty), price: fresh.price, product: ticket.product };
-      const r = await Vault.mock.trade(order);
-      acct = await Vault.mock.account();
-      orders = await Vault.mock.orders(60);
+      const qty = Number(ticket.qty);
+      const d = chk.decision;
+      let text;
+      if (d.mode === 'now') {
+        const order = { symbol: ticket.symbol, side: ticket.side, qty, price: d.price, product: ticket.legacy ? 'MIS' : 'CNC', note: ticket.type === 'LIMIT' ? 'Limit' : d.practice ? 'Practice fill' : '' };
+        const extras = {};
+        let skipped = '';
+        if (chk.plan) {
+          const x = MockTrade.exitFromPlan(chk.plan, ticket.side, ticket.symbol, d.price, today);
+          if (x.exit) extras.save = [{ col: 'exits', id: ticket.symbol + ':' + x.exit.side, data: x.exit }];
+          else if (x.skipped) skipped = ' Its automatic exit was not set: ' + x.skipped;
+        }
+        const r = await Vault.mock.trade(order, extras);
+        text = SIDE_PAST[ticket.side] + ' ' + fmt(qty, 0) + ' ' + ticket.symbol + ' at ' + inr(d.price) + (r.fees ? ' (brokerage ' + inr(r.fees) + ')' : '') + '.' +
+          (extras.save ? ' Automatic exit set: ' + exitSummary(extras.save[0].data) + '.' : '') + skipped +
+          (moved ? ' The price moved from ' + inr(prevPrice) + ' while you were deciding.' : '');
+      } else {
+        const doc = {
+          symbol: ticket.symbol, side: ticket.side, qty, type: ticket.type, validity: ticket.gtt ? 'DATE' : 'DAY', amo: d.amo,
+          activeFrom: d.amo ? MockTrade.amoActiveFrom(now) : today, createdDate: today, note: d.amo ? 'AMO' : 'Limit'
+        };
+        if (ticket.type === 'LIMIT') doc.limitPrice = Number(ticket.limit);
+        if (ticket.gtt) doc.validTill = ticket.till;
+        if (chk.plan) doc.plan = chk.plan;
+        await Vault.mock.save('pending', null, doc);
+        text = d.amo
+          ? 'AMO placed: ' + describeWaiting(doc) + '. It runs at the next market open.'
+          : 'Limit order placed: ' + describeWaiting(doc) + '. It waits until the price gets there.';
+      }
+      await loadTradeState();
       ticket.qty = '';
-      paintSummary(); paintTicket(); paintPositions(); paintOrders();
+      paintTrade();
       const o2 = $('#me-t-msg');
-      if (o2) o2.innerHTML = msg('ok', (order.side === 'BUY' ? 'Bought ' : 'Sold ') + fmt(order.qty, 0) + ' ' + order.symbol + ' at ' + inr(order.price) +
-        (r.fees ? ' (brokerage ' + inr(r.fees) + ')' : '') + '.' + (moved ? ' The price moved from ' + inr(prevPrice) + ' while you were deciding.' : ''));
+      if (o2) o2.innerHTML = msg('ok', text);
     } catch (e) {
       if (out) out.innerHTML = msg('err', e.message);
       updateTicketUI();
+    }
+  }
+
+  async function saveExit(key) {
+    const out = $('#me-x-msg');
+    try {
+      const k = MockTrade.parseKey(key);
+      const side = k.kind === 'SHORT' ? 'SHORT' : 'LONG';
+      const price = (await freshQuote(k.symbol));
+      if (!price) throw new Error("Couldn't get a price to check your levels against. Try again.");
+      const x = { target: $('#me-x-target').value, stop: $('#me-x-stop').value, trailPct: $('#me-x-trail').value, sellOn: $('#me-x-sellon').value };
+      const err = MockTrade.validateExit(side, price.price, x, todayIST());
+      if (err) throw new Error(err);
+      const data = { symbol: k.symbol, side, startPrice: price.price, createdDate: todayIST() };
+      if (x.target !== '') data.target = Number(x.target);
+      if (x.stop !== '') data.stop = Number(x.stop);
+      if (x.trailPct !== '') data.trailPct = Number(x.trailPct);
+      if (x.sellOn) data.sellOn = x.sellOn;
+      await Vault.mock.save('exits', k.symbol + ':' + side, data);
+      exitEditKey = null;
+      exits = await Vault.mock.list('exits');
+      paintPositions();
+      runAutomation().catch(() => {});
+    } catch (e) {
+      if (out) out.innerHTML = msg('err', e.message);
+    }
+  }
+
+  async function runBackground() {
+    try {
+      await runAutomation();
+    } catch (e) {
+      console.warn('Automatic order check failed:', e);
     }
   }
 
@@ -667,8 +967,8 @@ const Me = (() => {
     stopTick();
     tickTimer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (tab === 'watch') refreshWatchQuotes(true).catch(() => {});
-      else if (tab === 'portfolio') refreshPortfolioQuotes(true).catch(() => {});
+      if (tab === 'watch') { refreshWatchQuotes(true).catch(() => {}); runBackground(); }
+      else if (tab === 'portfolio') { refreshPortfolioQuotes(true).catch(() => {}); runBackground(); }
       else refreshTradeQuotes(true).catch(() => {});
     }, 60000);
   }
@@ -678,10 +978,23 @@ const Me = (() => {
   }
 
   async function onClick(e) {
-    const el = e.target.closest('[data-act],[data-side],[data-product]');
+    const el = e.target.closest('[data-act],[data-side],[data-type]');
     if (!el) return;
-    if (el.dataset.side) { ticket.side = el.dataset.side; updateTicketUI(); return; }
-    if (el.dataset.product) { ticket.product = el.dataset.product; updateTicketUI(); return; }
+    if (el.dataset.side) {
+      ticket.side = el.dataset.side;
+      if (ticket.side !== 'SELL') ticket.legacy = false;
+      updateTicketUI();
+      return;
+    }
+    if (el.dataset.type) {
+      ticket.type = el.dataset.type;
+      if (ticket.type === 'LIMIT' && !ticket.limit && ticketQuote) {
+        ticket.limit = ticketQuote.price.toFixed(2);
+        if ($('#me-t-limit')) $('#me-t-limit').value = ticket.limit;
+      }
+      updateTicketUI();
+      return;
+    }
     const act = el.dataset.act;
     const row = el.closest('[data-sym]');
     const sym = row ? row.dataset.sym : null;
@@ -723,17 +1036,33 @@ const Me = (() => {
         catch (err) { if (out) out.innerHTML = msg('err', err.message); }
       }
       else if (act === 'game-reset') {
-        if (window.confirm('Delete this game and start over? Your order history will be erased.')) { await Vault.mock.reset(); ticketQuote = null; sqNotice = null; await renderTrade(); }
+        if (window.confirm('Delete this game and start over? Your order history will be erased.')) { await Vault.mock.reset(); ticketQuote = null; autoNotice = null; exitEditKey = null; await renderTrade(); }
       }
       else if (act === 'trade-refresh') { el.disabled = true; await refreshTradeQuotes(true); await renderTrade(); }
       else if (act === 'tk-get') await loadTicketQuote();
       else if (act === 'tk-max') { const c = checkTicket(ticket, acct, ticketQuote, Date.now()); if (c.max) { ticket.qty = String(c.max); $('#me-t-qty').value = ticket.qty; updateTicketUI(); } }
       else if (act === 'tk-place') await placeOrder();
-      else if (act === 'pos-sell') {
+      else if (act === 'pos-close') {
         const key = el.closest('[data-key]').dataset.key; const k = MockTrade.parseKey(key);
-        ticket = { symbol: k.symbol, side: 'SELL', product: k.product, qty: String(acct.positions[key].qty) };
+        ticket = Object.assign(blankTicket(k.symbol), { side: k.kind === 'SHORT' ? 'COVER' : 'SELL', qty: String(acct.positions[key].qty), legacy: k.kind === 'LEGACY' });
         ticketQuote = null; paintTicket(); loadTicketQuote();
         const t = $('#me-t-ticket'); if (t && t.scrollIntoView) t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      else if (act === 'pend-cancel') {
+        const id = el.closest('[data-id]').dataset.id;
+        await Vault.mock.remove('pending', id); waiting = await Vault.mock.list('pending'); paintOpenOrders();
+      }
+      else if (act === 'lim-dec' || act === 'lim-inc') {
+        const cur = Number(ticket.limit) || (ticketQuote ? ticketQuote.price : 0);
+        if (cur > 0) { ticket.limit = Math.max(0.05, Math.round((cur + (act === 'lim-inc' ? 0.05 : -0.05)) * 100) / 100).toFixed(2); $('#me-t-limit').value = ticket.limit; updateTicketUI(); }
+      }
+      else if (act === 'exit-open') { exitEditKey = el.closest('[data-key]').dataset.key; paintPositions(); }
+      else if (act === 'exit-close') { exitEditKey = null; paintPositions(); }
+      else if (act === 'exit-save') await saveExit(el.closest('[data-key]').dataset.key);
+      else if (act === 'exit-remove') {
+        const k = MockTrade.parseKey(el.closest('[data-key]').dataset.key);
+        await Vault.mock.remove('exits', k.symbol + ':' + (k.kind === 'SHORT' ? 'SHORT' : 'LONG'));
+        exitEditKey = null; exits = await Vault.mock.list('exits'); paintPositions();
       }
       else if (act === 'lb-load') { paintBoard(await Vault.leaderboard.top(20)); }
       else if (act === 'lb-post') {
@@ -764,13 +1093,19 @@ const Me = (() => {
       else if (e.target.id === 'me-t-sym') loadTicketQuote();
       else if (e.target.id === 'me-h-cost' || e.target.id === 'me-h-qty') holdSave();
     });
+    const ticketFields = { 'me-t-limit': 'limit', 'me-t-till': 'till', 'me-t-stop': 'stop', 'me-t-target': 'target', 'me-t-trail': 'trail', 'me-t-sellon': 'sellOn' };
     root.addEventListener('input', (e) => {
       if (e.target.id === 'me-t-qty') { ticket.qty = e.target.value.replace(/[^0-9]/g, ''); if (e.target.value !== ticket.qty) e.target.value = ticket.qty; updateTicketUI(); }
       else if (e.target.id === 'me-t-sym') { ticket.symbol = e.target.value.toUpperCase(); ticketQuote = null; updateTicketUI(); }
+      else if (ticketFields[e.target.id]) { ticket[ticketFields[e.target.id]] = e.target.value; updateTicketUI(); }
     });
     root.addEventListener('change', (e) => {
       if (e.target.id === 'me-w-sort') { wSort = e.target.value; paintWatch(); }
       else if (e.target.id === 'me-t-sym') loadTicketQuote();
+      else if (e.target.id === 'me-t-gtt') { ticket.gtt = e.target.checked; updateTicketUI(); }
+      else if (e.target.id === 'me-t-plan') { ticket.plan = e.target.checked; updateTicketUI(); }
+      else if (e.target.id === 'me-t-practice') { ticket.practice = e.target.checked; updateTicketUI(); }
+      else if (ticketFields[e.target.id]) { ticket[ticketFields[e.target.id]] = e.target.value; updateTicketUI(); }
     });
     $$('.more-item[data-me]').forEach((b) =>
       b.addEventListener('click', () => {
@@ -795,22 +1130,26 @@ const Me = (() => {
     const ts = $('#trade-shortcut');
     if (ts) ts.addEventListener('click', () => {
       const cur = currentTicker();
-      if (cur) { ticket.symbol = cur; ticketQuote = null; }
+      if (cur) { ticket = blankTicket(cur); ticketQuote = null; }
       select('trade');
       App.showView('me');
     });
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && tickTimer) {
-        if (tab === 'trade') refreshTradeQuotes(true).catch(() => {});
+      if (!document.hidden) {
+        if (tickTimer && tab === 'trade') refreshTradeQuotes(true).catch(() => {});
+        else runBackground();
       }
     });
     if (typeof FB !== 'undefined') {
       FB.onAuth(() => {
         syncTitleButtons();
         if ($('#view-me') && !$('#view-me').classList.contains('hidden')) render();
+        else setTimeout(runBackground, 1500);
       });
     }
     syncTitleButtons();
+    // Waiting orders and automatic exits can only act while the app is open, so check as soon as it opens.
+    setTimeout(runBackground, 2500);
   }
 
   if (typeof document !== 'undefined') {
@@ -818,5 +1157,5 @@ const Me = (() => {
     else init();
   }
 
-  return { init, show, hide, select, syncTitleButtons, portfolioStats, concentrationNote, checkTicket };
+  return { init, show, hide, select, syncTitleButtons, portfolioStats, concentrationNote, checkTicket, runBackground };
 })();
