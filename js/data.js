@@ -2,11 +2,29 @@
  * Yahoo chart with CORS fallbacks. Fundamentals from Google Sheets.
  */
 const DataService = (() => {
-  // Optional: paste your own Cloudflare Worker URL here (see
-  // yahoo-cors-worker.js) for a dedicated CORS proxy that isn't shared with
-  // the public internet's traffic. Leave blank to rely on the public
-  // fallbacks only.
+  // Optional: your own Cloudflare Worker (see yahoo-cors-worker.js) gives live
+  // Yahoo prices through a relay that is yours alone. Leave it blank and the
+  // app uses the Google Finance backup (about 20 minutes delayed, served by
+  // your Apps Script) whenever Yahoo can't be reached.
   const YAHOO_PROXY_WORKER = 'https://yahoo-chart- proxy.vritramitra.workers.dev/'; // e.g. 'https://yahoo-chart-proxy.you.workers.dev'
+
+  // ---- Google Finance backup (installed by app.js via setBackup) ----
+  // Yahoo is only reachable through CORS proxies, and the free public ones
+  // have been dying. The Apps Script backend is reachable without any proxy,
+  // so it serves history and quotes from Google Finance whenever Yahoo can't
+  // be reached. Once every Yahoo route has failed, Yahoo is skipped for a few
+  // minutes so each request doesn't first wait out a string of timeouts.
+  let backup = null;
+  const YAHOO_RETRY_MS = 5 * 60 * 1000;
+  let yahooDownUntil = 0;
+  let quoteSource = 'yahoo';
+  const yahooDown = () => Date.now() < yahooDownUntil;
+  const markYahooDown = () => {
+    yahooDownUntil = Date.now() + YAHOO_RETRY_MS;
+  };
+  function setBackup(b) {
+    backup = b;
+  }
 
   function normalizeTicker(raw) {
     let t = (raw || '').toUpperCase().trim();
@@ -47,13 +65,13 @@ const DataService = (() => {
     if (YAHOO_PROXY_WORKER) {
       proxies.push(YAHOO_PROXY_WORKER + '?url=' + encodeURIComponent(direct[0]));
     }
-    proxies.push(
-      'https://api.allorigins.win/raw?url=' + encodeURIComponent(direct[0]),
-      'https://corsproxy.io/?' + encodeURIComponent(direct[0])
-      // api.codetabs.com removed — the service shut down permanently on
-      // June 30, 2026, so every request to it was a guaranteed failure
-      // burning one of the 5 race slots for nothing.
-    );
+    // Free public proxies, best effort only. Removed because they can never
+    // work: api.codetabs.com (shut down June 30, 2026) and corsproxy.io (since
+    // Nov 2026 it refuses every request without a paid API key, answering 403).
+    // api.allorigins.win is kept but has been timing out for months; the
+    // dependable routes are your own Worker (YAHOO_PROXY_WORKER) and the
+    // Google Finance backup below.
+    proxies.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(direct[0]));
     return direct.concat(proxies);
   }
 
@@ -83,12 +101,52 @@ const DataService = (() => {
 
   async function fetchYahooChart(ticker) {
     const urls = chartUrls(ticker, '1d', '5y');
-    // Race every direct/proxy URL in parallel instead of trying them one at a
-    // time. Sequentially, N failing sources each waiting out a 7s timeout
-    // means up to N*7s before giving up. In parallel, worst case is ~7s
-    // regardless of how many fallbacks we have, and we return as soon as the
-    // first one succeeds.
-    return raceSources(urls, (json) => parseChart(json, false));
+    const hasBackup = !!(backup && backup.history);
+    if (!(hasBackup && yahooDown())) {
+      try {
+        // Race every direct/proxy URL in parallel instead of trying them one
+        // at a time. Sequentially, N failing sources each waiting out a 7s
+        // timeout means up to N*7s before giving up. In parallel, worst case
+        // is ~7s regardless of how many fallbacks we have, and we return as
+        // soon as the first one succeeds.
+        const r = await raceSources(urls, (json) => parseChart(json, false));
+        yahooDownUntil = 0;
+        return r;
+      } catch (e) {
+        if (!hasBackup) throw e;
+        console.warn('Yahoo Finance unreachable, trying Google Finance instead:', (e && e.message) || e);
+        const viaGoogle = await chartFromBackup(ticker);
+        // Only now is Yahoo treated as down: the backup just answered for a
+        // ticker Yahoo could not, which is evidence of an outage. A mistyped or
+        // delisted ticker fails on BOTH and must not switch Yahoo off.
+        markYahooDown();
+        return viaGoogle;
+      }
+    }
+    return chartFromBackup(ticker);
+  }
+
+  async function chartFromBackup(ticker) {
+    const d = await backup.history(ticker);
+    const rows = ((d && d.rows) || [])
+      .map((r) => ({ date: String(r[0]), open: Number(r[1]), high: Number(r[2]), low: Number(r[3]), close: Number(r[4]), volume: Number(r[5]) || 0 }))
+      .filter((r) => r.close > 0)
+      .map((r) => ({ date: r.date, open: r.open || r.close, high: r.high || r.close, low: r.low || r.close, close: r.close, volume: r.volume }));
+    if (rows.length < 20) throw new Error('Google Finance returned too little history for ' + ticker);
+    const last = rows[rows.length - 1];
+    const prev = rows[rows.length - 2];
+    const year = rows.slice(-252);
+    return {
+      history: rows,
+      meta: {
+        shortName: (d && d.name) || ticker.replace('.NS', ''),
+        regularMarketPrice: last.close,
+        chartPreviousClose: prev.close,
+        fiftyTwoWeekHigh: Math.max.apply(null, year.map((r) => r.high)),
+        fiftyTwoWeekLow: Math.min.apply(null, year.map((r) => r.low)),
+        source: 'google'
+      }
+    };
   }
 
   // Yahoo enforces practical range limits per intraday interval — these are
@@ -97,6 +155,9 @@ const DataService = (() => {
   const INTRADAY_RANGE = { '5m': '5d', '15m': '5d', '30m': '1mo', '60m': '3mo' };
 
   async function fetchIntraday(ticker, interval) {
+    if (yahooDown()) {
+      throw new Error('Intraday charts need Yahoo Finance, which cannot be reached right now.');
+    }
     const range = INTRADAY_RANGE[interval] || '5d';
     const urls = chartUrls(ticker, interval, range);
     return raceSources(urls, (json) => parseChart(json, true));
@@ -158,7 +219,8 @@ const DataService = (() => {
         fiftyTwoWeekHigh: chart.meta && chart.meta.fiftyTwoWeekHigh,
         fiftyTwoWeekLow: chart.meta && chart.meta.fiftyTwoWeekLow,
         fundamentalsLive: false,
-        chartOk: true
+        chartOk: true,
+        dataSource: (chart.meta && chart.meta.source) || 'yahoo'
       };
       return { history: chart.history, info, meta: chart.meta };
     } catch (e) {
@@ -178,8 +240,7 @@ const DataService = (() => {
   }
 
   async function fetchBenchmarkHistory() {
-    const urls = chartUrls('^NSEI', '1d', '5y');
-    return raceSources(urls, (json) => parseChart(json, false));
+    return fetchYahooChart('^NSEI');
   }
 
   // ---------- light-weight quotes (watchlist, portfolio, mock trading) ----------
@@ -228,22 +289,84 @@ const DataService = (() => {
     return raceSources(chartUrls(ticker, '1d', '5d'), parseQuote);
   }
 
-  // Many symbols at once, a few requests in flight at a time so the public
-  // CORS proxies aren't hammered. A symbol that fails maps to null.
-  async function fetchQuotes(tickers, concurrency) {
+  async function quotesFromBackup(list) {
+    const rows = await backup.quotes(list);
     const out = {};
-    const queue = Array.from(new Set(tickers.filter(Boolean)));
+    list.forEach((t) => {
+      out[t] = null;
+    });
+    (rows || []).forEach((r) => {
+      const price = Number(r.price);
+      if (!(price > 0) || !(r.symbol in out)) return;
+      const prev = Number(r.prevClose) > 0 ? Number(r.prevClose) : null;
+      out[r.symbol] = {
+        symbol: r.symbol,
+        name: r.name || r.symbol,
+        price,
+        prevClose: prev,
+        change: prev ? price - prev : null,
+        changePct: prev ? (price / prev - 1) * 100 : null,
+        time: Number(r.time) || 0
+      };
+    });
+    quoteSource = 'google';
+    return out;
+  }
+
+  // Many symbols at once, a few requests in flight at a time so the public
+  // CORS proxies aren't hammered. A symbol that fails maps to null. If the
+  // first few attempts ALL fail, Yahoo is treated as down: the rest are not
+  // attempted one by one (that would take minutes of timeouts) and the whole
+  // list is fetched in a single request from the Google Finance backup.
+  async function fetchQuotes(tickers, concurrency) {
+    const list = Array.from(new Set(tickers.filter(Boolean)));
+    const hasBackup = !!(backup && backup.quotes);
+    if (hasBackup && yahooDown() && list.length) {
+      try {
+        return await quotesFromBackup(list);
+      } catch (e) {
+        console.warn('Google Finance quotes failed:', (e && e.message) || e);
+        return Object.fromEntries(list.map((t) => [t, null]));
+      }
+    }
+    const out = {};
+    const queue = list.slice();
+    let ok = 0;
+    let streak = 0;
+    let giveUp = false;
     const workers = Array.from({ length: Math.min(concurrency || 4, queue.length) }, async () => {
-      while (queue.length) {
+      while (queue.length && !giveUp) {
         const t = queue.shift();
         try {
           out[t] = await fetchQuote(t);
+          ok++;
+          streak = 0;
         } catch (e) {
           out[t] = null;
+          streak++;
+          if (hasBackup && ok === 0 && streak >= 3) giveUp = true;
         }
       }
     });
     await Promise.all(workers);
+    if (ok > 0) {
+      yahooDownUntil = 0;
+      quoteSource = 'yahoo';
+      return out;
+    }
+    if (hasBackup && list.length) {
+      try {
+        const viaGoogle = await quotesFromBackup(list);
+        // Same rule as charts: only an actual answer from Google proves an outage.
+        if (Object.values(viaGoogle).some(Boolean)) markYahooDown();
+        return viaGoogle;
+      } catch (e) {
+        console.warn('Google Finance quotes failed:', (e && e.message) || e);
+      }
+    }
+    list.forEach((t) => {
+      if (!(t in out)) out[t] = null;
+    });
     return out;
   }
 
@@ -260,11 +383,62 @@ const DataService = (() => {
     return rows;
   }
 
+  // Daily open/high/low/close bars (India dates), used to replay what happened to
+  // waiting orders and automatic exits while the app was closed.
+  function parseDailyBars(json) {
+    const result = json && json.chart && json.chart.result && json.chart.result[0];
+    if (!result || !result.timestamp) throw new Error('Empty chart');
+    const q = result.indicators && result.indicators.quote && result.indicators.quote[0];
+    if (!q) throw new Error('No bars');
+    const rows = [];
+    result.timestamp.forEach((t, i) => {
+      const o = q.open && q.open[i], h = q.high && q.high[i], l = q.low && q.low[i], c = q.close && q.close[i];
+      if ([o, h, l, c].every((v) => v != null && !isNaN(v))) rows.push({ date: istDate(t), open: Number(o), high: Number(h), low: Number(l), close: Number(c) });
+    });
+    if (!rows.length) throw new Error('No bars');
+    return rows;
+  }
+
+  async function fetchDailyBars(ticker, range) {
+    const hasBackup = !!(backup && backup.history);
+    let rows = null;
+    if (!(hasBackup && yahooDown())) {
+      try {
+        rows = await raceSources(chartUrls(ticker, '1d', range || '6mo'), parseDailyBars);
+        yahooDownUntil = 0;
+      } catch (e) {
+        if (!hasBackup) throw e;
+      }
+    }
+    if (!rows) {
+      const d = await backup.history(ticker);
+      rows = ((d && d.rows) || [])
+        .map((r) => ({ date: String(r[0]), open: Number(r[1]), high: Number(r[2]), low: Number(r[3]), close: Number(r[4]) }))
+        .filter((r) => r.close > 0 && r.open > 0 && r.high > 0 && r.low > 0);
+      if (rows.length) markYahooDown();
+    }
+    return rows;
+  }
+
   // The closing price of a given trading day (YYYY-MM-DD, India time). If that
   // date had no session, the latest earlier close is used. Returns null if
   // the date is older than the window fetched.
   async function fetchDailyClose(ticker, dateStr) {
-    const rows = await raceSources(chartUrls(ticker, '1d', '3mo'), parseDailyCloses);
+    const hasBackup = !!(backup && backup.history);
+    let rows = null;
+    if (!(hasBackup && yahooDown())) {
+      try {
+        rows = await raceSources(chartUrls(ticker, '1d', '3mo'), parseDailyCloses);
+        yahooDownUntil = 0;
+      } catch (e) {
+        if (!hasBackup) throw e;
+      }
+    }
+    if (!rows) {
+      const d = await backup.history(ticker);
+      rows = ((d && d.rows) || []).map((r) => ({ date: String(r[0]), close: Number(r[4]) })).filter((r) => r.close > 0);
+      if (rows.length) markYahooDown();
+    }
     let best = null;
     rows.forEach((r) => {
       if (r.date <= dateStr) best = r;
@@ -274,6 +448,7 @@ const DataService = (() => {
 
   return {
     normalizeTicker, loadAll, fetchIntraday, fetchBenchmarkHistory,
-    fetchQuote, fetchQuotes, fetchDailyClose, parseQuote, parseDailyCloses
+    fetchQuote, fetchQuotes, fetchDailyClose, fetchDailyBars, parseQuote, parseDailyCloses, parseDailyBars,
+    setBackup, lastQuoteSource: () => quoteSource, yahooIsDown: yahooDown
   };
 })();
