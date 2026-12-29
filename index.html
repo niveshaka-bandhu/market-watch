@@ -87,6 +87,18 @@
     .me-exitform { border-top:1px dashed var(--border); padding-top:10px; margin-top:4px; }
     .me-segs[aria-label="Order type"] .me-seg { padding:7px 12px; }
     #asset-actions { display:none; gap:8px; margin:0 0 14px; }
+    #money-top { display:none; }
+    .card { min-width:0; }
+    .js-plotly-plot, .plot-container { max-width:100%; }
+    #rolling-risk-chart, #mc-chart, #bt-chart { overflow:hidden; }
+    .me-scan { padding:10px 0; border-bottom:1px solid var(--border); font-size:12.5px; line-height:1.6; }
+    .me-scan:last-child { border-bottom:0; }
+    @media (max-width:768px) {
+      #money-top { display:block; flex:none; width:44px; border:0; border-radius:50%; background:#fff; font-size:21px; cursor:pointer; }
+      .lookup-row { gap:6px; } .lookup-wrap { min-width:0; } .analyse-btn { padding:0 10px; }
+      #return-projection table.data-table { white-space:normal; table-layout:fixed; font-size:11.5px; }
+      #return-projection table.data-table th, #return-projection table.data-table td { position:static; max-width:none; padding:6px 4px; }
+    }
   </style>
 </head>
 <body>
@@ -129,6 +141,7 @@
             <div id="search-suggest" class="search-suggest" hidden></div>
           </div>
           <button type="button" id="analyse-btn" class="analyse-btn">Analyse</button>
+          <button type="button" id="money-top" aria-label="Open My Money">💼</button>
         </div>
       </div>
 

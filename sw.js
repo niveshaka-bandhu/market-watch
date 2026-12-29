@@ -1,4 +1,4 @@
-const CACHE_NAME = 'quant-verdict-v8';
+const CACHE_NAME = 'quant-verdict-v9';
 const ASSETS = [
   './',
   './index.html',

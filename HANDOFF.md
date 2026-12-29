@@ -96,3 +96,11 @@ Read before editing; make surgical patches with asserts on exact matches; run `n
 rather than just syntax; report test failures honestly (several "failures" were test mistakes, a few were real bugs: fix the
 code, not the assertion); copy shipped files to `/mnt/user-data/outputs` (flat names for older files, `js/` for newer ones) and
 call present_files; give the owner a short list of exactly which files to upload.
+
+## Session 29 Dec 2026
+- Added: 💼 button in the mobile top bar; charts resize to their box (hidden-tab Plotly 700px bug); projection table fits phones;
+  watchlist scan (first 10, `App.scanStock` + report in Watchlist, stored in `quantScan:v1`, 12 h freshness, only while the app
+  is open with the scan started from the Watchlist tab); mock-game card and 🎮 buttons in Portfolio; `sw.js` cache v9.
+- To upload: index.html, sw.js, js/app.js, js/me.js, js/charts.js, js/data.js. No Apps Script or rules change.
+- Tested: `tests/test_mobile_scan.js` (Chromium at 390 px, fake Yahoo/Screener), test_hedge, test_progressive.
+  Not tested: real phone, live services, sign-in/cloud mode, real 10-stock scan timing.
