@@ -252,7 +252,7 @@ const Me = (() => {
           '<option value="chg"' + (wSort === 'chg' ? ' selected' : '') + '>Biggest mover</option><option value="az"' + (wSort === 'az' ? ' selected' : '') + '>A to Z</option></select> ' +
           '<button class="me-btn" data-act="watch-refresh">Refresh</button></span></div>' + rows
         : '<div class="me-empty">Nothing here yet. Add a symbol above, or tap <b>☆ Watch</b> on any stock you analyse.</div>') +
-      '</div>';
+      '</div>' + scanCard();
   }
 
   async function renderWatch() {
@@ -262,6 +262,7 @@ const Me = (() => {
       wItems = await Vault.watchlist.list();
       if (t !== token.watch) return;
       paintWatch();
+      if (scanAuto) runScan(false).catch((e) => console.warn(e));
       await refreshWatchQuotes(false, t);
     } catch (e) {
       if (t === token.watch) pane.innerHTML = errorCard(e, 'watch');
@@ -288,6 +289,91 @@ const Me = (() => {
     } catch (e) {
       if (out) out.innerHTML = msg('err', e.message);
     }
+  }
+
+  // ------------------------------- watchlist scan -------------------------------
+  // Fundamentals + chart for up to 10 watchlist stocks, one at a time (the Screener
+  // sheet can only read one company at once). Results are saved as they arrive, so
+  // closing the app loses nothing; anything older than 12 hours is scanned again.
+  const SCAN_KEY = 'quantScan:v1';
+  const SCAN_MAX = 10;
+  const SCAN_TTL = 12 * 3600000;
+  let scan = { running: false, stop: false, now: '', done: 0, total: 0 };
+  let scanAuto = true; // switched off for this visit once the user presses Stop
+  function scanResults() {
+    try { return JSON.parse(localStorage.getItem(SCAN_KEY)) || {}; } catch (e) { return {}; }
+  }
+  const scanDue = (r) => !r || Date.now() - r.at > (r.complete ? SCAN_TTL : 30 * 60000); // failures retry after 30 min
+
+  function repaintWatch() {
+    if (tab !== 'watch' || !$('#me-w-sym')) return;
+    const input = $('#me-w-sym');
+    const keep = input.value;
+    const typing = document.activeElement === input;
+    paintWatch();
+    $('#me-w-sym').value = keep;
+    if (typing) $('#me-w-sym').focus();
+  }
+
+  async function runScan(force) {
+    if (scan.running || typeof App === 'undefined' || !App.scanStock) return;
+    const saved = scanResults();
+    const todo = wItems.slice(0, SCAN_MAX).map((i) => i.symbol).filter((s) => force || scanDue(saved[s]));
+    if (!todo.length) return;
+    scan = { running: true, stop: false, now: '', done: 0, total: todo.length };
+    let lock = null;
+    try { lock = await navigator.wakeLock.request('screen'); } catch (e) { /* not supported */ }
+    for (const sym of todo) {
+      if (scan.stop) break;
+      scan.now = sym;
+      repaintWatch();
+      let r;
+      try { r = await App.scanStock(sym); }
+      catch (e) { r = { error: e.message || 'Could not scan' }; }
+      const all = scanResults();
+      // A failed retry must not wipe an earlier good result.
+      if (!r.error || !all[sym] || all[sym].error) all[sym] = Object.assign(r, { at: Date.now() });
+      try { localStorage.setItem(SCAN_KEY, JSON.stringify(all)); } catch (e) { console.warn(e); }
+      scan.done++;
+      if (!scan.stop && scan.done < scan.total) await new Promise((ok) => setTimeout(ok, 3000));
+    }
+    scan.running = false;
+    if (lock) lock.release().catch(() => {});
+    repaintWatch();
+  }
+
+  function scanLines() {
+    const res = scanResults();
+    return wItems.slice(0, SCAN_MAX).filter((i) => res[i.symbol]).map((i) => ({ sym: i.symbol, r: res[i.symbol] }));
+  }
+  function scanCard() {
+    if (!wItems.length) return '';
+    const lines = scanLines();
+    return '<div class="me-card"><div class="me-toolbar"><h3>Scan report</h3><span>' +
+      (scan.running ? '<button class="me-btn" data-act="scan-stop">Stop</button>'
+        : '<button class="me-btn primary" data-act="scan-run">Scan all now</button>') +
+      (lines.length ? ' <button class="me-btn" data-act="scan-share">Share</button>' : '') + '</span></div>' +
+      '<div class="me-note-line" id="me-scan-status">' +
+      (scan.running ? 'Scanning ' + esc(scan.now) + ' (' + (scan.done + 1) + ' of ' + scan.total + '). Each can take a few minutes. Keep the app open.'
+        : 'Fundamentals and chart for up to ' + SCAN_MAX + ' stocks. Runs by itself here when a result is over 12 hours old.') +
+      (wItems.length > SCAN_MAX ? ' Only the first ' + SCAN_MAX + ' added are scanned.' : '') + '</div>' +
+      lines.map(({ sym, r }) => '<div class="me-scan" data-sym="' + esc(sym) + '"><b>' + esc(sym) + '</b>' +
+        (r.price ? ' ' + inr(r.price) : '') + ' <span class="me-name">' + esc(when(r.at)) + '</span>' +
+        (r.error ? '<div class="me-down">' + esc(r.error) + '</div>'
+          : (r.action ? '<div><b>' + esc(r.action) + '</b></div>' : '') +
+            '<div>Fundamentals: ' + esc(r.fund || 'not available') + '<br>Chart: ' + esc(r.chart || 'not available') +
+            '<br>Valuation: ' + esc(r.value || 'n/a') + ', risk: ' + esc(r.risk || 'n/a') + '</div>' +
+            (r.complete ? '' : '<div class="me-name">Partial data, will be retried.</div>')) +
+        ' <button class="me-link" data-act="analyse">Open full analysis</button></div>').join('') +
+      '</div>';
+  }
+  async function shareScan() {
+    const text = 'Watchlist scan\n\n' + scanLines().map(({ sym, r }) => sym + ': ' +
+      (r.error || [r.action, 'Fundamentals ' + (r.fund || 'n/a'), 'Chart ' + (r.chart || 'n/a')].filter(Boolean).join(' | '))).join('\n');
+    try {
+      if (navigator.share) await navigator.share({ text });
+      else { await navigator.clipboard.writeText(text); window.alert('Report copied.'); }
+    } catch (e) { /* share sheet closed */ }
   }
 
   // ---------------------------------- portfolio ----------------------------------
@@ -336,16 +422,41 @@ const Me = (() => {
             '<tr data-sym="' + esc(r.symbol) + '"><td><b>' + esc(r.symbol) + '</b></td><td>' + fmt(r.qty, r.qty % 1 ? 2 : 0) + '</td><td>' + fmt(r.avgCost) + '</td>' +
             '<td>' + (r.priced ? fmt(r.price) : '—') + '</td><td>' + fmt(r.value, 0) + '</td>' +
             '<td class="' + tone(r.pnl) + '">' + sgn(r.pnl, 0) + '<br><small>' + sgn(r.pnlPct, 1) + '%</small></td><td>' + fmt(r.weight, 1) + '%</td>' +
-            '<td class="me-rowbtns"><button class="me-btn ghost" data-act="hold-edit" aria-label="Edit ' + esc(r.symbol) + '">✎</button>' +
+            '<td class="me-rowbtns"><button class="me-btn ghost" data-act="trade" aria-label="Mock trade ' + esc(r.symbol) + '">🎮</button>' +
+            '<button class="me-btn ghost" data-act="hold-edit" aria-label="Edit ' + esc(r.symbol) + '">✎</button>' +
             '<button class="me-btn ghost" data-act="hold-remove" aria-label="Remove ' + esc(r.symbol) + '">✕</button></td></tr>').join('') +
           '</tbody></table></div><div class="me-note-line">' + (viaGoogle() ? 'Prices are from Google Finance (about 20 minutes delayed) because Yahoo Finance could not be reached.' : 'Prices come from Yahoo Finance and may be delayed.') + ' Weights use current value.</div></div>'
-        : '');
+        : '') + mockCard();
+  }
+
+  let pMock = null; // the mock game, shown under the real holdings
+  function mockCard() {
+    if (!pMock) {
+      return '<div class="me-card"><h3>🎮 Mock trading</h3><div class="me-empty">Practise buying and selling with pretend money.</div>' +
+        '<button class="me-btn primary" data-act="mock-open">Start mock trading</button></div>';
+    }
+    const syms = Object.keys(pMock.positions).map((k) => MockTrade.parseKey(k).symbol);
+    const quotes = cachedQuotes(syms);
+    const prices = {};
+    Object.keys(quotes).forEach((s) => { prices[s] = quotes[s].price; });
+    const eq = MockTrade.equity(pMock, prices);
+    const ret = (eq / pMock.startingCash - 1) * 100;
+    return '<div class="me-card"><h3>🎮 Mock trading</h3><div class="me-stats">' +
+      '<div class="me-stat"><div class="k">Total value</div><div class="v">' + inr(eq, 0) + '</div></div>' +
+      '<div class="me-stat"><div class="k">Return</div><div class="v ' + tone(ret) + '">' + sgn(ret) + '%</div></div></div>' +
+      MockTrade.unrealized(pMock, prices).map((r) =>
+        '<div class="me-row"><div><div class="me-sym">' + esc(r.symbol) + (r.kind === 'SHORT' ? ' <span class="me-pill mis">Short</span>' : '') + '</div>' +
+        '<div class="me-name">' + fmt(r.qty, 0) + ' × ' + fmt(r.avgPrice) + (r.priced ? '' : ' · no live price') + '</div></div>' +
+        '<div class="me-px"><div class="me-price">' + inr(r.last) + '</div><div class="me-chg ' + tone(r.pnl) + '">' + sgn(r.pnl, 0) + ' (' + sgn(r.pnlPct, 1) + '%)</div></div></div>').join('') +
+      '<button class="me-btn primary wide" data-act="mock-open">Buy or sell</button></div>';
   }
 
   async function renderPortfolio() {
     const t = ++token.portfolio;
     try {
       pItems = await Vault.holdings.list();
+      if (t !== token.portfolio) return;
+      pMock = await Vault.mock.account().catch(() => null);
       if (t !== token.portfolio) return;
       paintPortfolio();
       await refreshPortfolioQuotes(false, t);
@@ -355,8 +466,10 @@ const Me = (() => {
   }
   async function refreshPortfolioQuotes(force, t) {
     const mine = t || token.portfolio;
-    if (!pItems.length) return;
-    await getQuotes(pItems.map((h) => h.symbol), force);
+    const syms = Array.from(new Set(pItems.map((h) => h.symbol)
+      .concat(pMock ? Object.keys(pMock.positions).map((k) => MockTrade.parseKey(k).symbol) : [])));
+    if (!syms.length) return;
+    await getQuotes(syms, force);
     if (mine === token.portfolio && tab === 'portfolio') paintPortfolio();
   }
   async function holdSave() {
@@ -1018,6 +1131,9 @@ const Me = (() => {
       else if (act === 'watch-add') await watchAdd($('#me-w-sym').value);
       else if (act === 'watch-add-current') await watchAdd(currentTicker());
       else if (act === 'watch-refresh') { el.disabled = true; await refreshWatchQuotes(true); }
+      else if (act === 'scan-run') { scanAuto = true; await runScan(true); }
+      else if (act === 'scan-stop') { scanAuto = false; scan.stop = true; el.disabled = true; el.textContent = 'Stopping after this one…'; }
+      else if (act === 'scan-share') await shareScan();
       else if (act === 'remove' && sym) { await Vault.watchlist.remove(sym); syncTitleButtons(); await renderWatch(); }
       else if (act === 'note' && sym) {
         const cur = (wItems.find((i) => i.symbol === sym) || {}).note || '';
@@ -1026,6 +1142,7 @@ const Me = (() => {
       }
       else if (act === 'analyse' && sym) { App.analyse(sym); }
       else if (act === 'trade' && sym) { ticket.symbol = sym; ticketQuote = null; select('trade'); await render(); loadTicketQuote(); }
+      else if (act === 'mock-open') { select('trade'); await render(); }
       else if (act === 'hold-save') await holdSave();
       else if (act === 'hold-refresh') { el.disabled = true; await refreshPortfolioQuotes(true); }
       else if (act === 'hold-edit' && sym) { paintPortfolio(sym); const f = $('#me-h-qty'); if (f) f.focus(); }
@@ -1127,6 +1244,8 @@ const Me = (() => {
       wt.disabled = false;
       syncTitleButtons();
     });
+    const top = $('#money-top');
+    if (top) top.addEventListener('click', () => App.showView('me'));
     const ts = $('#trade-shortcut');
     if (ts) ts.addEventListener('click', () => {
       const cur = currentTicker();

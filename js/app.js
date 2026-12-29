@@ -7,7 +7,7 @@ const SHEETS_API = 'https://script.google.com/macros/s/AKfycbxgR0EC7xaqe9H0Wx9gG
 const SHEETS_ANALYSE_TIMEOUT_MS = 185000;
 // Your GitHub Pages URL for this app — shown at the end of the shared text
 // report so whoever receives it can open the app themselves.
-const APP_URL = 'https://niveshaka-bandhu.github.io/market-watch/';
+const APP_URL = 'https://YOUR-USERNAME.github.io/YOUR-REPO/';
 
 const App = (() => {
   let state = {
@@ -3901,6 +3901,43 @@ const App = (() => {
   // overwrite the screen after the user has moved on.
   let loadSeq = 0;
 
+  // Fundamentals + chart verdicts for one stock, for the watchlist scan. Uses the same
+  // engine as the Analyse page, and leaves the stock on screen untouched.
+  let userFetch = null;
+  async function scanStock(raw) {
+    await userFetch;
+    const ticker = DataService.normalizeTicker(raw);
+    const [chartRes, res] = await Promise.all([
+      DataService.loadAll(ticker),
+      sheetsJsonp({ action: 'analyse', ticker: raw }, SHEETS_ANALYSE_TIMEOUT_MS).catch(() => null)
+    ]);
+    // Everything below is synchronous, so borrowing `state` cannot be seen by the page.
+    const saved = Object.assign({}, state);
+    try {
+      state.rawInput = raw;
+      state.ticker = ticker;
+      state.fromCache = true; // no verdict-history writes from a scan
+      state.sheet = null;
+      state.info = chartRes.info || {};
+      const sheet = res && res.ok && res.data;
+      if (sheet) applySheet(sheet);
+      const hasChart = applyChartResult(chartRes);
+      if (!sheet && !hasChart) throw new Error('No price or fundamental data');
+      return {
+        action: state.bottomLine ? state.bottomLine.action : '',
+        fund: state.longTermVerdict ? state.longTermVerdict.verdict : '',
+        chart: state.verdict ? state.verdict.master : '',
+        value: state.valuationVerdict ? state.valuationVerdict.tag : '',
+        risk: state.riskVerdict ? state.riskVerdict.level : '',
+        price: hasChart ? state.df[state.df.length - 1].close : null,
+        complete: !!(sheet && sheet.stable !== false && hasChart)
+      };
+    } finally {
+      Object.keys(state).forEach((k) => { if (!(k in saved)) delete state[k]; });
+      Object.assign(state, saved);
+    }
+  }
+
   async function loadTicker() {
     const raw = ($('#ticker-input').value || '').trim().toUpperCase();
     if (!raw) return;
@@ -4012,6 +4049,7 @@ const App = (() => {
       // Don't make the chart wait: put it on screen as soon as it is ready (unless the
       // fundamentals already beat it, or a saved analysis is showing), then fill in
       // the rest when the scrape finishes.
+      userFetch = sheetPromise; // the watchlist scan waits for this before asking the server
       let sheetSettled = false;
       sheetPromise.then(() => { sheetSettled = true; });
       if (!usedCache) {
@@ -4168,7 +4206,10 @@ const App = (() => {
     }
     hide($('#view-learn'));
 
-    if (!state.df && !state.sheet) return;
+    if (!state.df && !state.sheet) {
+      if (view === 'market') show($('#view-market')); // back from My Money before any stock is loaded
+      return;
+    }
     if (view === 'market') {
       show($('#view-market'));
       hide($('#view-quant'));
@@ -4451,7 +4492,7 @@ const App = (() => {
     return loadTicker();
   }
 
-  return { init, currentTicker: () => state.rawInput, analyse, showView: setWorkspace };
+  return { init, currentTicker: () => state.rawInput, analyse, scanStock, showView: setWorkspace };
 })();
 
 document.addEventListener('DOMContentLoaded', App.init);

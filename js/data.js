@@ -6,7 +6,7 @@ const DataService = (() => {
   // Yahoo prices through a relay that is yours alone. Leave it blank and the
   // app uses the Google Finance backup (about 20 minutes delayed, served by
   // your Apps Script) whenever Yahoo can't be reached.
-  const YAHOO_PROXY_WORKER = 'https://yahoo-chart- proxy.vritramitra.workers.dev/'; // e.g. 'https://yahoo-chart-proxy.you.workers.dev'
+  const YAHOO_PROXY_WORKER = ''; // e.g. 'https://yahoo-chart-proxy.you.workers.dev'
 
   // ---- Google Finance backup (installed by app.js via setBackup) ----
   // Yahoo is only reachable through CORS proxies, and the free public ones

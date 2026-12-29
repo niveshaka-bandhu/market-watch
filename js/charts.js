@@ -360,7 +360,7 @@ const Charts = (() => {
       }
     };
 
-    Plotly.newPlot(targetId.replace(/^#/, ''), traces, layout, { responsive: true, displayModeBar: false });
+    plot(targetId.replace(/^#/, ''), traces, layout, { responsive: true, displayModeBar: false });
   }
 
   function monteCarloChart(simMatrix) {
@@ -400,7 +400,7 @@ const Charts = (() => {
       yaxis: { ...layoutBase.yaxis, title: 'Simulated Price (₹)' }
     };
 
-    Plotly.newPlot('mc-chart', traces, layout, { responsive: true, displayModeBar: false });
+    plot('mc-chart', traces, layout, { responsive: true, displayModeBar: false });
   }
 
   function backtestChart(dates, strategy, buyHold) {
@@ -430,7 +430,7 @@ const Charts = (() => {
       yaxis: { ...layoutBase.yaxis, title: 'Portfolio Value (₹)' }
     };
 
-    Plotly.newPlot('bt-chart', traces, layout, { responsive: true, displayModeBar: false });
+    plot('bt-chart', traces, layout, { responsive: true, displayModeBar: false });
   }
 
   // P/E and P/B charts — same container as the price chart, just a
@@ -479,7 +479,22 @@ const Charts = (() => {
       yaxis: { ...layoutBase.yaxis, title: label }
     };
 
-    Plotly.newPlot(targetId.replace(/^#/, ''), traces, layout, { responsive: true, displayModeBar: false });
+    plot(targetId.replace(/^#/, ''), traces, layout, { responsive: true, displayModeBar: false });
+  }
+
+  // A chart drawn inside a hidden tab gets Plotly's 700px default, which pushes a phone
+  // page sideways. Watch each chart box and resize whenever its real width appears or changes.
+  function plot(id, traces, layout, config) {
+    Plotly.newPlot(id, traces, layout, config);
+    const el = document.getElementById(id);
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (el._ro) el._ro.disconnect();
+    let width = 0;
+    el._ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      if (w && w !== width) { width = w; if (el.data) Plotly.Plots.resize(el); }
+    });
+    el._ro.observe(el);
   }
 
   // Rolling volatility (left axis, %) and Sharpe (right axis) over time —
@@ -519,8 +534,17 @@ const Charts = (() => {
       yaxis: { ...layoutBase.yaxis, title: 'Vol %', side: 'left' },
       yaxis2: { gridcolor: 'transparent', linecolor: lineColor, title: 'Sharpe', overlaying: 'y', side: 'right' }
     };
+    // On a phone the axis titles eat width: name the lines in a legend above the plot instead.
+    if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 768px)').matches) {
+      traces[0].name = 'Volatility % (left)';
+      traces[1].name = 'Sharpe (right)';
+      layout.margin = { l: 26, r: 24, t: 34, b: 30 };
+      layout.yaxis.title = '';
+      layout.yaxis2.title = '';
+      layout.legend = { orientation: 'h', x: 0, y: 1.18, font: { size: 11 } };
+    }
 
-    Plotly.newPlot(targetId, traces, layout, { responsive: true, displayModeBar: false });
+    plot(targetId, traces, layout, { responsive: true, displayModeBar: false });
   }
 
   return {
