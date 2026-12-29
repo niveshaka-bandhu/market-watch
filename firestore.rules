@@ -155,7 +155,10 @@ service cloud.firestore {
     }
 
     // ---------------------------- mock trading ------------------------------
-    // mock/{uid}                  account: cash + a map of open positions (key: SYMBOL, or SYMBOL:MIS for intraday)
+    // mock/{uid}                  account: cash, collateral locked for shorts, and a map of open positions
+    //                             (key: SYMBOL for longs, SYMBOL:SHORT for shorts, SYMBOL:MIS for old intraday longs)
+    // mock/{uid}/exits/{id}       standing instructions (target / stop / trailing stop / sell date)
+    // mock/{uid}/pending/{id}     waiting orders (limit, AMO, valid-till-a-date)
     // mock/{uid}/orders/{orderId} append-only ledger of fills
     //
     // A trade is ONE atomic write (a transaction or batch) that
@@ -175,12 +178,31 @@ service cloud.firestore {
         allow delete: if isOwner(uid);        // part of a reset
         // no update: fills are immutable
       }
+
+      // An exit moves no money by itself. When it triggers, the app places an
+      // ordinary SELL or COVER order, which goes through orderOk() like any other.
+      // So these rules only keep the documents well-formed and private.
+      // The document id is "SYMBOL:LONG" or "SYMBOL:SHORT": one exit per position.
+      match /exits/{exitId} {
+        allow read: if isOwner(uid);
+        allow create, update: if isOwner(uid) && exitOk(exitId);
+        allow delete: if isOwner(uid);
+      }
+
+      // Waiting orders: limit orders, after-market (AMO) orders and orders valid till a
+      // date. Like exits they move no money; when one fills, the app places an ordinary
+      // order (checked by orderOk) and deletes the waiting order in the same write.
+      match /pending/{pendingId} {
+        allow read: if isOwner(uid);
+        allow create, update: if isOwner(uid) && pendingOk();
+        allow delete: if isOwner(uid);
+      }
     }
 
-    // Position-map key for an order: the plain symbol for delivery (CNC), and
-    // "SYMBOL:MIS" for intraday, so the two kinds of holding stay separate.
+    // Position-map key for an order: the plain symbol for a long position,
+    // "SYMBOL:SHORT" for a short, and "SYMBOL:MIS" for an old intraday long.
     function posKey(o) {
-      return o.product == 'MIS' ? o.symbol + ':MIS' : o.symbol;
+      return (o.side == 'SHORT' || o.side == 'COVER') ? o.symbol + ':SHORT' : (o.product == 'MIS' ? o.symbol + ':MIS' : o.symbol);
     }
 
     function orderPath(uid, id) {
@@ -189,8 +211,9 @@ service cloud.firestore {
 
     function accountCreateOk() {
       let d = request.resource.data;
-      return d.keys().hasOnly(['cash', 'startingCash', 'positions', 'orderCount', 'lastOrderId', 'createdAt', 'updatedAt'])
+      return d.keys().hasOnly(['cash', 'locked', 'startingCash', 'positions', 'orderCount', 'lastOrderId', 'createdAt', 'updatedAt'])
         && d.keys().hasAll(['cash', 'startingCash', 'positions', 'orderCount', 'lastOrderId', 'createdAt', 'updatedAt'])
+        && d.get('locked', 0) == 0
         && d.startingCash in [100000, 500000, 1000000, 5000000]
         && d.cash == d.startingCash
         && d.positions is map
@@ -204,7 +227,9 @@ service cloud.firestore {
     function accountUpdateOk(uid) {
       let n = request.resource.data;
       let o = resource.data;
-      return n.diff(o).affectedKeys().hasOnly(['cash', 'positions', 'orderCount', 'lastOrderId', 'updatedAt'])
+      return n.diff(o).affectedKeys().hasOnly(['cash', 'locked', 'positions', 'orderCount', 'lastOrderId', 'updatedAt'])
+        && n.get('locked', 0) is number
+        && n.get('locked', 0) >= 0
         && n.orderCount == o.orderCount + 1
         && n.updatedAt == request.time
         && n.lastOrderId is string
@@ -220,11 +245,13 @@ service cloud.firestore {
       let acct = /databases/$(database)/documents/mock/$(uid);
       let b = get(acct).data;          // account before this write
       let a = getAfter(acct).data;     // account after this write
-      return o.keys().hasOnly(['symbol', 'side', 'qty', 'price', 'fees', 'product', 'ts'])
+      return o.keys().hasOnly(['symbol', 'side', 'qty', 'price', 'fees', 'product', 'ts', 'note'])
         && o.keys().hasAll(['symbol', 'side', 'qty', 'price', 'fees', 'product', 'ts'])
         && validSymbol(o.symbol)
-        && o.side in ['BUY', 'SELL']
+        && o.side in ['BUY', 'SELL', 'SHORT', 'COVER']
         && o.product in ['CNC', 'MIS']
+        && (o.product == 'CNC' || o.side == 'SELL')      // intraday was removed: only an old position can still be sold
+        && str(o.get('note', ''), 60)
         && whole(o.qty, 1, 1000000)
         && num(o.price, 0.01, 1000000)
         && num(o.fees, 0, 100000)
@@ -237,7 +264,7 @@ service cloud.firestore {
         && a.positions.diff(b.positions).affectedKeys().hasOnly([posKey(o)])
         && a.positions.size() <= 50
         && (!(posKey(o) in a.positions) || a.positions[posKey(o)].keys().hasOnly(['qty', 'avgPrice']))
-        && (o.side == 'BUY' ? buyOk(b, a, o) : sellOk(b, a, o));
+        && (o.side == 'BUY' ? buyOk(b, a, o) : (o.side == 'SELL' ? sellOk(b, a, o) : (o.side == 'SHORT' ? shortOk(b, a, o) : coverOk(b, a, o))));
       // ---- STRICT MODE (optional) --------------------------------------------
       // Make fills cheat-resistant by pinning the price to a quote published by
       // a trusted process (Admin credentials bypass rules, so only your own
@@ -248,11 +275,14 @@ service cloud.firestore {
       //   && get(/databases/$(database)/documents/quotes/$(o.symbol)).data.updatedAt > request.time - duration.value(10, 'm')
     }
 
+    // Every trade keeps collateral untouched or moves it by exactly what the maths says.
+    // "locked" is missing on accounts made before shorting existed, so it reads as 0.
     function buyOk(b, a, o) {
       let bp = b.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
       let ap = a.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
-      return a.cash >= 0
+      return a.cash - a.get('locked', 0) >= -0.05                      // cannot spend cash that backs a short
         && approx(a.cash, b.cash - (o.qty * o.price + o.fees), 0.05)
+        && approx(a.get('locked', 0), b.get('locked', 0), 0.05)
         && ap.qty == bp.qty + o.qty
         && approx(ap.avgPrice, (bp.qty * bp.avgPrice + o.qty * o.price) / (bp.qty + o.qty), 0.01);
     }
@@ -262,8 +292,77 @@ service cloud.firestore {
       let ap = a.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
       return o.qty <= bp.qty
         && approx(a.cash, b.cash + (o.qty * o.price - o.fees), 0.05)
+        && approx(a.get('locked', 0), b.get('locked', 0), 0.05)
         && ap.qty == bp.qty - o.qty
         && (ap.qty == 0 || approx(ap.avgPrice, bp.avgPrice, 0.01));
+    }
+
+    // SHORT: sell shares you do not own. The sale value is set aside as collateral
+    // (locked) out of your own cash; nothing is credited, and it must be fully backed.
+    function shortOk(b, a, o) {
+      let bp = b.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
+      let ap = a.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
+      return approx(a.cash, b.cash - o.fees, 0.05)
+        && approx(a.get('locked', 0), b.get('locked', 0) + o.qty * o.price, 0.05)
+        && a.cash - a.get('locked', 0) >= -0.05                        // fully backed by cash
+        && ap.qty == bp.qty + o.qty
+        && approx(ap.avgPrice, (bp.qty * bp.avgPrice + o.qty * o.price) / (bp.qty + o.qty), 0.01);
+    }
+
+    // COVER: buy back shares you shorted. Profit or loss is settled in cash and the
+    // collateral is released. The buy-back price counts for at most twice the entry
+    // price, so a loss can never be larger than the collateral.
+    function coverOk(b, a, o) {
+      let bp = b.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
+      let ap = a.positions.get(posKey(o), {'qty': 0, 'avgPrice': 0});
+      let pe = o.price > 2 * bp.avgPrice ? 2 * bp.avgPrice : o.price;
+      return o.qty <= bp.qty
+        && approx(a.cash, b.cash + o.qty * (bp.avgPrice - pe) - o.fees, 0.05)
+        && (approx(a.get('locked', 0), b.get('locked', 0) - o.qty * bp.avgPrice, 0.05) || (a.get('locked', 0) == 0 && b.get('locked', 0) - o.qty * bp.avgPrice < 0.05))
+        && ap.qty == bp.qty - o.qty
+        && (ap.qty == 0 || approx(ap.avgPrice, bp.avgPrice, 0.01));
+    }
+
+    function pendingOk() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['symbol', 'side', 'qty', 'type', 'limitPrice', 'validity', 'validTill', 'amo', 'activeFrom', 'createdDate', 'createdAt', 'plan', 'note'])
+        && d.keys().hasAll(['symbol', 'side', 'qty', 'type', 'validity', 'amo', 'activeFrom', 'createdDate', 'createdAt'])
+        && validSymbol(d.symbol)
+        && d.side in ['BUY', 'SELL', 'SHORT', 'COVER']
+        && whole(d.qty, 1, 1000000)
+        && d.type in ['MARKET', 'LIMIT']
+        && (d.type == 'MARKET' || ('limitPrice' in d && num(d.limitPrice, 0.01, 1000000)))
+        && d.validity in ['DAY', 'DATE']
+        && (d.validity == 'DAY' || ('validTill' in d && d.validTill is string && d.validTill.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')))
+        && d.amo is bool
+        && d.activeFrom is string && d.activeFrom.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
+        && d.createdDate is string && d.createdDate.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
+        && str(d.get('note', ''), 60)
+        && (!('plan' in d) || (d.plan is map
+              && d.plan.keys().hasOnly(['stop', 'target', 'trailPct', 'sellOn'])
+              && num(d.plan.get('stop', 1), 0.01, 1000000)
+              && num(d.plan.get('target', 1), 0.01, 1000000)
+              && num(d.plan.get('trailPct', 1), 0.5, 50)
+              && (!('sellOn' in d.plan) || (d.plan.sellOn is string && d.plan.sellOn.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')))))
+        && d.createdAt == request.time;
+    }
+
+    function exitOk(id) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['symbol', 'side', 'target', 'stop', 'trailPct', 'sellOn', 'startPrice', 'createdDate', 'createdAt'])
+        && d.keys().hasAll(['symbol', 'side', 'startPrice', 'createdDate', 'createdAt'])
+        && validSymbol(d.symbol)
+        && d.side in ['LONG', 'SHORT']
+        && id == d.symbol + ':' + d.side
+        && num(d.startPrice, 0.01, 1000000)
+        && num(d.get('target', 1), 0.01, 1000000)
+        && num(d.get('stop', 1), 0.01, 1000000)
+        && num(d.get('trailPct', 1), 0.5, 50)
+        && ('target' in d || 'stop' in d || 'trailPct' in d || 'sellOn' in d)
+        && (!('sellOn' in d) || (d.sellOn is string && d.sellOn.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')))
+        && d.createdDate is string
+        && d.createdDate.matches('^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')
+        && d.createdAt == request.time;
     }
 
     // Prices published by a trusted process. Nobody can write from a client.

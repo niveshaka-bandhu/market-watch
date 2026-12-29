@@ -842,6 +842,25 @@ const App = (() => {
     });
   }
 
+  // Google Finance backup for prices, served by the same Apps Script backend
+  // (no CORS proxy involved). DataService only uses it when Yahoo Finance
+  // can't be reached; see DataService.setBackup. The 40s timeouts sit just above
+  // the Apps Script's own 25s wait, so a stuck backup can't stall a page for long.
+  // (Tolerates an older data.js: if the two files get uploaded at different
+  // times the app keeps working, just without the backup.)
+  if (typeof DataService.setBackup === 'function') DataService.setBackup({
+    async history(ticker) {
+      const res = await sheetsJsonp({ action: 'history', ticker }, 40000);
+      if (!res || !res.ok) throw new Error((res && res.error) || 'Google Finance history failed');
+      return res.data;
+    },
+    async quotes(tickers) {
+      const res = await sheetsJsonp({ action: 'quotes', tickers: tickers.join(',') }, 40000);
+      if (!res || !res.ok) throw new Error((res && res.error) || 'Google Finance quotes failed');
+      return res.data;
+    }
+  });
+
   const EQUITY_CACHE_KEY = 'quantVerdict.equityIndex.v1';
   const EQUITY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 
@@ -3589,6 +3608,10 @@ const App = (() => {
   function renderDataWarning() {
     const box = $('#error-box');
     if (!box) return;
+    if (state.sheetLoading) {
+      hide(box); // fundamentals are on their way; the banner says so
+      return;
+    }
     const chartMissing = !state.df;
     const sheetMissing = !state.sheet;
     const sheetUnstable = !!(state.sheet && state.sheet.stable === false);
@@ -3833,7 +3856,20 @@ const App = (() => {
     if (!el || !state.rawInput) return;
     const displayName = (state.sheet && state.sheet.companyName) || state.rawInput;
     el.textContent = 'Strategic Asset Intelligence Center (' + displayName + ')';
+    updateSourceNote();
     if (typeof Me !== 'undefined') Me.syncTitleButtons();
+  }
+
+  // Says so when the chart came from the Google Finance backup, so delayed
+  // prices are never mistaken for live ones.
+  function updateSourceNote() {
+    const el = $('#source-note');
+    if (!el) return;
+    const google = !!(state.info && state.info.dataSource === 'google');
+    el.style.display = google ? 'block' : 'none';
+    if (google) {
+      el.textContent = 'Prices are from Google Finance (about 20 minutes delayed) because Yahoo Finance could not be reached right now.';
+    }
   }
 
   // Inputs that auto-fill only when empty (so a user's own edits survive a
@@ -3861,6 +3897,10 @@ const App = (() => {
     renderDataWarning();
   }
 
+  // Identifies the current load, so a slow response for a PREVIOUS ticker can't
+  // overwrite the screen after the user has moved on.
+  let loadSeq = 0;
+
   async function loadTicker() {
     const raw = ($('#ticker-input').value || '').trim().toUpperCase();
     if (!raw) return;
@@ -3869,6 +3909,8 @@ const App = (() => {
       return;
     }
 
+    const seq = ++loadSeq;
+    state.sheetLoading = false;
     state.rawInput = raw;
     state.ticker = DataService.normalizeTicker(raw);
     state.showBollinger = $('#show-bb') ? $('#show-bb').checked : true;
@@ -3943,11 +3985,14 @@ const App = (() => {
     // on the Screener sheet are slow to resolve — update the message over
     // time so a long wait doesn't look like the page has frozen.
     let loadSecs = 0;
+    let earlyShown = false; // the chart was put on screen before the fundamentals arrived
     const progressTimer = setInterval(() => {
       loadSecs += 5;
       if (loadSecs < 15) return;
       if (usedCache) {
         setCacheBanner('Showing your saved analysis from ' + timeAgo(cached.ts) + '. Still refreshing… (' + loadSecs + 's)');
+      } else if (earlyShown) {
+        setCacheBanner('Price chart is ready. Fundamentals are still loading… (' + loadSecs + 's, some tickers take a couple of minutes)');
       } else if (loadMsg) {
         loadMsg.innerHTML =
           '<div class="spinner"></div><div>Still loading fundamentals… (' + loadSecs +
@@ -3963,8 +4008,30 @@ const App = (() => {
         return null;
       });
 
+      // The chart usually arrives in seconds while the Screener scrape can take minutes.
+      // Don't make the chart wait: put it on screen as soon as it is ready (unless the
+      // fundamentals already beat it, or a saved analysis is showing), then fill in
+      // the rest when the scrape finishes.
+      let sheetSettled = false;
+      sheetPromise.then(() => { sheetSettled = true; });
+      if (!usedCache) {
+        chartPromise.then((cr) => {
+          if (seq !== loadSeq || sheetSettled) return;
+          if (!(cr && cr.history && cr.history.length >= 30)) return;
+          state.info = cr.info || {};
+          state.sheetLoading = true; // suppresses the "fundamentals unavailable" warning while they load
+          applyChartResult(cr);
+          presentAnalysis();
+          earlyShown = true;
+          setCacheBanner('Price chart is ready. Fundamentals are still loading, which can take a few minutes…');
+        }).catch(() => {});
+      }
+
       const [chartRes, sheetRes] = await Promise.all([chartPromise, sheetPromise]);
       clearInterval(progressTimer);
+      if (seq !== loadSeq) return; // the user has started another ticker meanwhile
+      state.sheetLoading = false;
+      if (earlyShown) hideCacheBanner();
 
       // A fresh result only replaces what's on screen when it's actually
       // usable: a failed refresh must never wipe a good saved analysis, and
@@ -3974,8 +4041,8 @@ const App = (() => {
       const freshChart = !!(chartRes && chartRes.history && chartRes.history.length >= 30);
 
       // Inputs that only auto-fill when empty must be cleared again so they
-      // pick up the fresh numbers rather than keeping the saved ones.
-      if (usedCache) clearTickerInputs();
+      // pick up the fresh numbers rather than keeping the saved (or chart-only) ones.
+      if (usedCache || earlyShown) clearTickerInputs();
 
       if (!usedCache || freshChart) state.info = chartRes.info || {};
       if (freshSheet) applySheet(sheetRes.data);
@@ -4034,6 +4101,7 @@ const App = (() => {
       persistAnalysis();
     } catch (err) {
       clearInterval(progressTimer);
+      state.sheetLoading = false;
       console.error(err);
       if (usedCache && (state.sheet || state.df)) {
         // Keep the saved analysis visible rather than replacing it with an error.

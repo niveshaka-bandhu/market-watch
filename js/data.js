@@ -6,7 +6,7 @@ const DataService = (() => {
   // Yahoo prices through a relay that is yours alone. Leave it blank and the
   // app uses the Google Finance backup (about 20 minutes delayed, served by
   // your Apps Script) whenever Yahoo can't be reached.
-  const YAHOO_PROXY_WORKER = 'https://yahoo-chart- proxy.vritramitra.workers.dev/'; // e.g. 'https://yahoo-chart-proxy.you.workers.dev'
+  const YAHOO_PROXY_WORKER = ''; // e.g. 'https://yahoo-chart-proxy.you.workers.dev'
 
   // ---- Google Finance backup (installed by app.js via setBackup) ----
   // Yahoo is only reachable through CORS proxies, and the free public ones
@@ -22,8 +22,14 @@ const DataService = (() => {
   const markYahooDown = () => {
     yahooDownUntil = Date.now() + YAHOO_RETRY_MS;
   };
-  function setBackup(b) {
+  // How long Yahoo gets before the Google backup is started alongside it. Waiting for
+  // Yahoo's own 8-second timeout first meant a dead proxy added 8 seconds to every
+  // first chart; now the backup starts after this short head start (or at once if
+  // Yahoo fails sooner) and whichever answers first wins.
+  let hedgeMs = 2500;
+  function setBackup(b, opts) {
     backup = b;
+    if (opts && typeof opts.hedgeMs === 'number') hedgeMs = opts.hedgeMs;
   }
 
   function normalizeTicker(raw) {
@@ -102,28 +108,63 @@ const DataService = (() => {
   async function fetchYahooChart(ticker) {
     const urls = chartUrls(ticker, '1d', '5y');
     const hasBackup = !!(backup && backup.history);
-    if (!(hasBackup && yahooDown())) {
-      try {
-        // Race every direct/proxy URL in parallel instead of trying them one
-        // at a time. Sequentially, N failing sources each waiting out a 7s
-        // timeout means up to N*7s before giving up. In parallel, worst case
-        // is ~7s regardless of how many fallbacks we have, and we return as
-        // soon as the first one succeeds.
-        const r = await raceSources(urls, (json) => parseChart(json, false));
-        yahooDownUntil = 0;
-        return r;
-      } catch (e) {
-        if (!hasBackup) throw e;
-        console.warn('Yahoo Finance unreachable, trying Google Finance instead:', (e && e.message) || e);
-        const viaGoogle = await chartFromBackup(ticker);
-        // Only now is Yahoo treated as down: the backup just answered for a
-        // ticker Yahoo could not, which is evidence of an outage. A mistyped or
-        // delisted ticker fails on BOTH and must not switch Yahoo off.
-        markYahooDown();
-        return viaGoogle;
-      }
+    if (hasBackup && yahooDown()) return chartFromBackup(ticker);
+    const yahoo = () => raceSources(urls, (json) => parseChart(json, false));
+    if (!hasBackup) {
+      const r = await yahoo();
+      yahooDownUntil = 0;
+      return r;
     }
-    return chartFromBackup(ticker);
+    // Race Yahoo against the Google backup instead of trying one after the other.
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let started = false;
+      let yahooFailed = false;
+      let backupOk = false;
+      let backupErr = null;
+      let timer = null;
+      const finish = (fn, v) => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          fn(v);
+        }
+      };
+      // Yahoo counts as down only when it FAILED and the backup answered: a slow
+      // Yahoo is not an outage, and a mistyped ticker fails on both.
+      const mark = () => {
+        if (yahooFailed && backupOk) markYahooDown();
+      };
+      const startBackup = () => {
+        if (started) return;
+        started = true;
+        chartFromBackup(ticker).then(
+          (r) => {
+            backupOk = true;
+            finish(resolve, r);
+            mark();
+          },
+          (e) => {
+            backupErr = e;
+            if (yahooFailed) finish(reject, e);
+          }
+        );
+      };
+      timer = setTimeout(startBackup, hedgeMs);
+      yahoo().then(
+        (r) => {
+          yahooDownUntil = 0;
+          finish(resolve, r);
+        },
+        (e) => {
+          yahooFailed = true;
+          console.warn('Yahoo Finance unreachable, using Google Finance instead:', (e && e.message) || e);
+          startBackup();
+          if (backupErr) finish(reject, backupErr);
+          mark();
+        }
+      );
+    });
   }
 
   async function chartFromBackup(ticker) {
@@ -189,9 +230,9 @@ const DataService = (() => {
   // failed... Error: timeout" told you nothing about which of the 5 sources
   // (2 direct, 3 proxies) actually failed or why — this makes that visible
   // per-source in the console without changing the race/fallback behavior.
-  function raceSources(urls, parse) {
+  function raceSources(urls, parse, ms) {
     const attempts = urls.map((url) =>
-      fetchJson(url, 8000)
+      fetchJson(url, ms || 8000)
         .then(parse)
         .catch((e) => {
           let host;
@@ -286,7 +327,7 @@ const DataService = (() => {
   }
 
   function fetchQuote(ticker) {
-    return raceSources(chartUrls(ticker, '1d', '5d'), parseQuote);
+    return raceSources(chartUrls(ticker, '1d', '5d'), parseQuote, 4000);
   }
 
   async function quotesFromBackup(list) {
